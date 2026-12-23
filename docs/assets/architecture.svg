@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#172554"/>
+    </linearGradient>
+    <linearGradient id="accentBlue" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="accentEmerald" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="1200" height="320" rx="18" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="2"/>
+  <text x="600" y="42" text-anchor="middle" fill="#F8FAFC" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="18" font-weight="700">GuaShop AI Studio · 端到端电商短视频爆款生产与去重架构管线</text>
+  <text x="600" y="65" text-anchor="middle" fill="#94A3B8" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12.5">本地原生桌面架构  |  DPAPI 硬件级密钥保险箱  |  多账号多线程异步并发  |  HTTP + Stdio 全局 MCP 开放协议</text>
+
+  <!-- Stage 1 -->
+  <g transform="translate(36, 92)">
+    <rect width="208" height="184" rx="12" fill="#0F172A" stroke="#3B82F6" stroke-width="1.5"/>
+    <rect x="14" y="14" width="58" height="22" rx="6" fill="#1D4ED8"/>
+    <text x="43" y="29" text-anchor="middle" fill="#EFF6FF" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="11" font-weight="700">STAGE 01</text>
+    <text x="16" y="58" fill="#F8FAFC" font-family="Microsoft YaHei, sans-serif" font-size="15" font-weight="700">选品透视与源片采集</text>
+    <text x="16" y="84" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 内嵌原生 Edge 零风控工作区</text>
+    <text x="16" y="106" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 罗盘 / 百应 30 天四栏数据透视</text>
+    <text x="16" y="128" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 外置 Chromium MV3 扩展直推</text>
+    <text x="16" y="150" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 1688 以图搜货源 &amp; ROI 精算</text>
+  </g>
+
+  <!-- Connector 1-2 -->
+  <line x1="248" y1="184" x2="272" y2="184" stroke="#38BDF8" stroke-width="2" stroke-dasharray="4 3"/>
+  <polygon points="272,179 282,184 272,189" fill="#38BDF8"/>
+
+  <!-- Stage 2 -->
+  <g transform="translate(286, 92)">
+    <rect width="208" height="184" rx="12" fill="#0F172A" stroke="#06B6D4" stroke-width="1.5"/>
+    <rect x="14" y="14" width="58" height="22" rx="6" fill="#0E7490"/>
+    <text x="43" y="29" text-anchor="middle" fill="#ECFEFF" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="11" font-weight="700">STAGE 02</text>
+    <text x="16" y="58" fill="#F8FAFC" font-family="Microsoft YaHei, sans-serif" font-size="15" font-weight="700">多模态拉片与 1:1 换品</text>
+    <text x="16" y="84" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· Faster-Whisper 语音逐字对齐</text>
+    <text x="16" y="106" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 全时段居中烧录字幕 OCR 校准</text>
+    <text x="16" y="128" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 商品图规格视觉解析防编造</text>
+    <text x="16" y="150" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 锁定原片句式 90%+ 原位换品</text>
+  </g>
+
+  <!-- Connector 2-3 -->
+  <line x1="498" y1="184" x2="522" y2="184" stroke="#34D399" stroke-width="2" stroke-dasharray="4 3"/>
+  <polygon points="522,179 532,184 522,189" fill="#34D399"/>
+
+  <!-- Stage 3 -->
+  <g transform="translate(536, 92)">
+    <rect width="208" height="184" rx="12" fill="#0F172A" stroke="#10B981" stroke-width="1.5"/>
+    <rect x="14" y="14" width="58" height="22" rx="6" fill="#047857"/>
+    <text x="43" y="29" text-anchor="middle" fill="#ECFDF5" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="11" font-weight="700">STAGE 03</text>
+    <text x="16" y="58" fill="#F8FAFC" font-family="Microsoft YaHei, sans-serif" font-size="15" font-weight="700">左右对比与圈图重绘</text>
+    <text x="16" y="84" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 原片无字底版自动擦除构建</text>
+    <text x="16" y="106" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 左原片 vs 右替换 9:16 宫格</text>
+    <text x="16" y="128" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 单格画笔圈选涂抹局部重绘</text>
+    <text x="16" y="150" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· Ctrl+Z 逐笔撤回 · 先验图后出片</text>
+  </g>
+
+  <!-- Connector 3-4 -->
+  <line x1="748" y1="184" x2="772" y2="184" stroke="#818CF8" stroke-width="2" stroke-dasharray="4 3"/>
+  <polygon points="772,179 782,184 772,189" fill="#818CF8"/>
+
+  <!-- Stage 4 -->
+  <g transform="translate(786, 92)">
+    <rect width="176" height="184" rx="12" fill="#0F172A" stroke="#8B5CF6" stroke-width="1.5"/>
+    <rect x="14" y="14" width="58" height="22" rx="6" fill="#6D28D9"/>
+    <text x="43" y="29" text-anchor="middle" fill="#F5F3FF" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="11" font-weight="700">STAGE 04</text>
+    <text x="16" y="58" fill="#F8FAFC" font-family="Microsoft YaHei, sans-serif" font-size="15" font-weight="700">多号并发音画合成</text>
+    <text x="16" y="84" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 豆包池多账号并发调度</text>
+    <text x="16" y="106" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 异常号自动隔离换号补齐</text>
+    <text x="16" y="128" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 长视频多段并行无缝拼接</text>
+    <text x="16" y="150" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 克隆语音 + 矢量字幕精修</text>
+  </g>
+
+  <!-- Connector 4-5 -->
+  <line x1="966" y1="184" x2="988" y2="184" stroke="#F59E0B" stroke-width="2" stroke-dasharray="4 3"/>
+  <polygon points="988,179 998,184 988,189" fill="#F59E0B"/>
+
+  <!-- Stage 5 -->
+  <g transform="translate(1002, 92)">
+    <rect width="162" height="184" rx="12" fill="#0F172A" stroke="#F59E0B" stroke-width="1.5"/>
+    <rect x="14" y="14" width="58" height="22" rx="6" fill="#B45309"/>
+    <text x="43" y="29" text-anchor="middle" fill="#FFFBEB" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="11" font-weight="700">STAGE 05</text>
+    <text x="16" y="58" fill="#F8FAFC" font-family="Microsoft YaHei, sans-serif" font-size="15" font-weight="700">首发去重与合规交付</text>
+    <text x="16" y="84" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 千川首发正向微加速</text>
+    <text x="16" y="106" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 时频域暗水印粉碎</text>
+    <text x="16" y="128" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 128-bit dHash 验重</text>
+    <text x="16" y="150" fill="#CBD5E1" font-family="Microsoft YaHei, sans-serif" font-size="12">· 音画违规词双检消音</text>
+  </g>
+</svg>

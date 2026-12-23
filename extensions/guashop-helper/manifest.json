@@ -1,0 +1,49 @@
+{
+  "manifest_version": 3,
+  "name": "瓜瓜带货大师 · 选品透视与视频提取插件",
+  "version": "1.2.1",
+  "description": "外部浏览器一键同步视频源直推「一刀不剪」与「1:1 爆款复刻」，支持罗盘/百应/千川/蝉妈妈/抖音/快手读取当前页与近30天透视查看。",
+  "permissions": [
+    "clipboardWrite",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://*.jinritemai.com/*",
+    "https://*.oceanengine.com/*",
+    "https://*.douyin.com/*",
+    "https://*.chanmama.com/*",
+    "https://*.kuaishou.com/*",
+    "https://*.kwaixiaodian.com/*",
+    "https://*.qq.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.jinritemai.com/*",
+        "https://*.oceanengine.com/*",
+        "https://*.douyin.com/*",
+        "https://*.chanmama.com/*",
+        "https://*.kuaishou.com/*",
+        "https://*.kwaixiaodian.com/*",
+        "https://*.qq.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "world": "ISOLATED"
+    }
+  ],
+  "icons": {
+    "128": "icon128.png"
+  },
+  "action": {
+    "default_title": "瓜瓜带货大师数据插件",
+    "default_icon": "icon128.png"
+  }
+}

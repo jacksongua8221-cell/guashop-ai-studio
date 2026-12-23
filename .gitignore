@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+.voice-venv/
+data/
+outputs/
+reports/
+/models/
+_optional_peer_runtime/
+!assets/models/
+!assets/models/*.onnx
+.mcp.json
+.env
+*.lock
+*.tmp

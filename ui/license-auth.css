@@ -1,0 +1,765 @@
+/* ==========================================================================
+   瓜瓜带货大师 · 正版授权门禁、顶栏胶囊、版本升级、公告与环境检测视觉系统 (license-auth.css)
+   零模糊软件渲染极速版 (Zero backdrop-filter / Zero blur / Zero conic-gradient)
+   专为 QtWebEngine CPU 软件合成优化：输入 0 延迟 · 闲置 <0.1% CPU
+   ========================================================================== */
+
+@keyframes gsEdgeStreamTop {
+  0% {
+    transform: translate3d(-130%, 0, 0);
+  }
+  100% {
+    transform: translate3d(260%, 0, 0);
+  }
+}
+
+@keyframes gsEdgeStreamBottom {
+  0% {
+    transform: translate3d(260%, 0, 0);
+  }
+  100% {
+    transform: translate3d(-130%, 0, 0);
+  }
+}
+
+@keyframes gsSpinnerTurn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ==========================================================================
+   1. Topbar Capsule Bar (#licenseTopMount)
+   ========================================================================== */
+
+.license-top-mount {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.license-top-mount button {
+  font-family: inherit;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.license-top-mount button:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+/* Unauthorized: Crisp Indigo-Slate Login Pill */
+.license-top-mount .gs-login-pill {
+  border: 1.5px solid #2563EB;
+  background: linear-gradient(135deg, #EFF6FF 0%, #EEF2FF 100%);
+  color: #1D4ED8;
+  font-weight: 700;
+  padding: 0 12px;
+}
+
+.license-top-mount .gs-login-pill:hover {
+  background: linear-gradient(135deg, #DBEAFE 0%, #E0E7FF 100%);
+  border-color: #1D4ED8;
+  color: #1E3A8A;
+}
+
+/* Authorized: Account Status + Quick Renewal Capsule */
+.gs-account-capsule {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 2px;
+  border-radius: 999px;
+  background: #F0FDF4;
+  border: 1px solid #86EFAC;
+}
+
+.gs-account-capsule.is-expiring {
+  background: #FFFBEB;
+  border-color: #FCD34D;
+}
+
+.license-top-mount .gs-account-btn {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: #14532D;
+  font-size: 11.5px;
+  gap: 5px;
+}
+
+.license-top-mount .gs-account-btn:hover {
+  background: rgba(22, 163, 74, 0.08);
+}
+
+.gs-account-capsule.is-expiring .gs-account-btn {
+  color: #92400E;
+}
+
+.gs-dot-ok {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: #16A34A;
+  flex-shrink: 0;
+}
+
+.gs-account-capsule.is-expiring .gs-dot-ok {
+  background: #D97706;
+}
+
+.gs-pill-sep {
+  width: 1px;
+  height: 10px;
+  background: rgba(20, 83, 45, 0.22);
+  flex-shrink: 0;
+}
+
+.license-top-mount .gs-renew-mini-btn {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid #F59E0B;
+  background: #FEF3C7;
+  color: #92400E;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.license-top-mount .gs-renew-mini-btn:hover {
+  background: #FDE68A;
+  color: #78350F;
+}
+
+/* Version / Env Check / Notice Pills */
+.license-top-mount .gs-util-pill {
+  border: 1px solid #E2E8F0;
+  background: #F8FAFC;
+  color: #334155;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 0 9px;
+}
+
+.license-top-mount .gs-util-pill:hover {
+  background: #EFF6FF;
+  border-color: #93C5FD;
+  color: #1D4ED8;
+}
+
+.license-top-mount .gs-util-pill.has-update {
+  border-color: #F59E0B;
+  background: #FFFBEB;
+  color: #B45309;
+  font-weight: 700;
+}
+
+.gs-unread-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: #EF4444;
+  flex-shrink: 0;
+}
+
+@media (max-width: 1420px) {
+  .gs-expiry-inline {
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .license-top-mount button {
+    padding: 0 7px;
+    font-size: 11px;
+  }
+}
+
+/* ==========================================================================
+   2. Zero-Blur High-FPS Modal Overlay & Specular Hairline Frame
+   ========================================================================== */
+
+.license-gate-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  /* Software-compositing safe solid RGBA backdrop — 0ms input latency */
+  background: rgba(15, 23, 42, 0.52);
+}
+
+.license-gate-overlay[hidden] {
+  display: none !important;
+}
+
+.license-card-shell {
+  position: relative;
+  width: 448px;
+  max-width: calc(100vw - 24px);
+  padding: 2px;
+  border-radius: 16px;
+  overflow: hidden;
+  background: linear-gradient(
+    135deg,
+    #2563EB 0%,
+    #0EA5E9 34%,
+    #6366F1 68%,
+    #10B981 100%
+  );
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.24), 0 0 0 1px rgba(37, 99, 235, 0.2);
+}
+
+.license-card-shell.is-wide {
+  width: min(670px, calc(100vw - 24px));
+}
+
+.license-card-shell::before,
+.license-card-shell::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  width: 44%;
+  height: 2.5px;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.license-card-shell::before {
+  top: 0;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.95) 50%, transparent 100%);
+  animation: gsEdgeStreamTop 3.8s ease-in-out infinite;
+}
+
+.license-card-shell::after {
+  bottom: 0;
+  background: linear-gradient(90deg, transparent 0%, #BAE6FD 45%, rgba(255, 255, 255, 0.95) 65%, transparent 100%);
+  animation: gsEdgeStreamBottom 3.8s ease-in-out infinite;
+}
+
+/* Paint-isolated inner card: cursor blink & typing repaint ONLY the input field */
+.license-card {
+  position: relative;
+  z-index: 1;
+  contain: layout paint;
+  background: linear-gradient(180deg, #F8FAFC 0%, #FFFFFF 38%, #FFFFFF 100%);
+  border-radius: 14px;
+  padding: 24px 24px 20px;
+  color: #0F172A;
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+/* Top-Right Close (×) Button */
+.license-close-btn {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid #E2E8F0;
+  background: #FFFFFF;
+  color: #475569;
+  font-size: 17px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 3;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.license-close-btn:hover {
+  background: #F1F5F9;
+  border-color: #94A3B8;
+  color: #0F172A;
+}
+
+.license-brand-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-right: 34px;
+  margin-bottom: 6px;
+  gap: 8px;
+}
+
+.license-brand-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.license-logo-mark {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #1E293B 0%, #0F172A 100%);
+  color: #FFFFFF;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+
+.license-brand-title {
+  font-size: 17px;
+  font-weight: 800;
+  color: #0F172A;
+  letter-spacing: -0.01em;
+}
+
+.license-ver-pill {
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: #EFF6FF;
+  border: 1px solid #BFDBFE;
+  color: #1D4ED8;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+}
+
+.license-subtitle {
+  font-size: 12px;
+  color: #64748B;
+  margin: 0 0 16px;
+  line-height: 1.5;
+}
+
+.license-alert {
+  margin-bottom: 13px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid #E2E8F0;
+  background: #F8FAFC;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.license-alert.is-error {
+  border-color: #FECACA;
+  background: #FEF2F2;
+  color: #B91C1C;
+}
+
+.license-alert.is-warn {
+  border-color: #FDE68A;
+  background: #FFFBEB;
+  color: #92400E;
+}
+
+.license-alert.is-ok {
+  border-color: #BBF7D0;
+  background: #F0FDF4;
+  color: #15803D;
+}
+
+.license-field-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 700;
+  color: #1E293B;
+  margin-bottom: 7px;
+}
+
+.license-field-hint {
+  font-size: 11px;
+  font-weight: 500;
+  color: #64748B;
+  font-variant-numeric: tabular-nums;
+}
+
+.license-input-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 13px;
+}
+
+.license-key-input {
+  flex: 1;
+  min-width: 0;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1.5px solid #CBD5E1;
+  background: #FFFFFF;
+  color: #0F172A;
+  font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  outline: none;
+  transition: border-color 0.12s ease;
+}
+
+.license-key-input:focus {
+  border-color: #2563EB;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
+}
+
+.license-paste-btn {
+  height: 38px;
+  padding: 0 13px;
+  border-radius: 8px;
+  border: 1px solid #CBD5E1;
+  background: #F8FAFC;
+  color: #1E293B;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.license-paste-btn:hover:not(:disabled) {
+  background: #EFF6FF;
+  border-color: #93C5FD;
+  color: #1D4ED8;
+}
+
+.license-activate-btn {
+  width: 100%;
+  height: 40px;
+  border-radius: 9px;
+  border: 1px solid #1D4ED8;
+  background: linear-gradient(135deg, #2563EB 0%, #1D4ED8 100%);
+  color: #FFFFFF;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  transition: background-color 0.12s ease, opacity 0.12s ease;
+}
+
+.license-activate-btn:hover:not(:disabled) {
+  background: linear-gradient(135deg, #1D4ED8 0%, #1E40AF 100%);
+}
+
+.license-activate-btn:disabled {
+  opacity: 0.62;
+  cursor: wait;
+}
+
+.gs-btn-spinner {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #FFFFFF;
+  animation: gsSpinnerTurn 0.75s linear infinite;
+}
+
+.license-sub-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 9px;
+}
+
+.license-sec-btn {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid #CBD5E1;
+  background: #F8FAFC;
+  color: #1E293B;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  text-decoration: none;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.license-sec-btn:hover:not(:disabled) {
+  background: #F1F5F9;
+  border-color: #94A3B8;
+  color: #0F172A;
+}
+
+.license-sec-btn.is-buy {
+  border-color: #FCD34D;
+  background: #FFFBEB;
+  color: #92400E;
+}
+
+.license-sec-btn.is-buy:hover {
+  background: #FEF3C7;
+  border-color: #F59E0B;
+  color: #78350F;
+}
+
+.license-footer-row {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #E2E8F0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.license-preview-btn {
+  border: 0;
+  background: transparent;
+  padding: 3px 6px;
+  border-radius: 5px;
+  color: #2563EB;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.license-preview-btn:hover {
+  background: #EFF6FF;
+  color: #1D4ED8;
+}
+
+.license-policy-note {
+  color: #64748B;
+  font-size: 11px;
+}
+
+/* ==========================================================================
+   3. Authorized Detail Grid, Notice Box & Update Ribbon
+   ========================================================================== */
+
+.lic-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.lic-kv-item {
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid #E2E8F0;
+  background: #F8FAFC;
+}
+
+.lic-kv-label {
+  font-size: 11px;
+  color: #64748B;
+  margin-bottom: 3px;
+}
+
+.lic-kv-val {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #0F172A;
+  font-variant-numeric: tabular-nums;
+  word-break: break-all;
+}
+
+.lic-notice-box {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: 9px;
+  border: 1px solid #DBEAFE;
+  background: #F8FAFC;
+  color: #1E293B;
+  font-size: 12.5px;
+  line-height: 1.68;
+  max-height: 290px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.gs-update-ribbon {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: #EFF6FF;
+  border: 1px solid #BFDBFE;
+  color: #1E40AF;
+  font-size: 12px;
+  font-weight: 700;
+  margin-bottom: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==========================================================================
+   4. System Environment Check & Multi-Channel Downloader Modal
+   ========================================================================== */
+
+.gs-sys-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid #BBF7D0;
+  background: #F0FDF4;
+  color: #14532D;
+  font-size: 12.5px;
+}
+
+.gs-sys-summary.has-missing {
+  border-color: #FDE68A;
+  background: #FFFBEB;
+  color: #92400E;
+}
+
+.gs-sys-cfg-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.gs-sys-cfg-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.gs-sys-cfg-grid select {
+  height: 32px;
+  border-radius: 7px;
+  border: 1px solid #CBD5E1;
+  padding: 0 8px;
+  font-size: 12px;
+  background: #FFFFFF;
+  color: #0F172A;
+}
+
+.gs-sys-progress-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid #93C5FD;
+  background: #EFF6FF;
+}
+
+.gs-sys-progress-box progress {
+  width: 100%;
+  height: 10px;
+  margin: 6px 0;
+  accent-color: #2563EB;
+}
+
+.gs-sys-log-box {
+  max-height: 88px;
+  overflow-y: auto;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #0F172A;
+  color: #E2E8F0;
+  font-family: Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.gs-sys-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 10px;
+  max-height: 330px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.gs-sys-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid #E2E8F0;
+  background: #F8FAFC;
+}
+
+.gs-sys-item.is-missing {
+  border-color: #FECACA;
+  background: #FEF2F2;
+}
+
+.gs-sys-item.is-warn {
+  border-color: #FDE68A;
+  background: #FFFBEB;
+}
+
+.gs-sys-badge {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 700;
+  margin-right: 6px;
+}
+
+.gs-sys-badge.ok {
+  background: #DCFCE7;
+  color: #15803D;
+}
+
+.gs-sys-badge.warn {
+  background: #FEF3C7;
+  color: #B45309;
+}
+
+.gs-sys-badge.missing {
+  background: #FEE2E2;
+  color: #B91C1C;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .license-card-shell::before,
+  .license-card-shell::after,
+  .gs-btn-spinner {
+    animation: none !important;
+  }
+}

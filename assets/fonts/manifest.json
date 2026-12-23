@@ -1,0 +1,98 @@
+[
+  {
+    "id": "wenkai",
+    "label": "霞鹜文楷",
+    "file": "assets/fonts/wenkai/LXGWWenKai-Regular.ttf",
+    "source": "https://github.com/lxgw/LxgwWenKai",
+    "download": "https://github.com/lxgw/LxgwWenKai/releases/download/v1.530/LXGWWenKai-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "license_file": "assets/fonts/wenkai/OFL.txt",
+    "sha256": "2d73eea94ad808999d90c0000c239a84a33b09d4bc6ab6c5b8bbf1eda8a7fc8b",
+    "size": 25928940,
+    "family": "LXGW WenKai"
+  },
+  {
+    "id": "mashan",
+    "label": "马善政毛笔体",
+    "file": "assets/fonts/mashan/MaShanZheng-Regular.ttf",
+    "source": "https://github.com/googlefonts/mashanzheng",
+    "download": "https://raw.githubusercontent.com/google/fonts/main/ofl/mashanzheng/MaShanZheng-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "license_file": "assets/fonts/mashan/OFL.txt",
+    "sha256": "6d2546bb189c732a8ca29af9e22457b152387d158aa459e4ac2ce1e51788b7fb",
+    "size": 5857936,
+    "family": "Ma Shan Zheng"
+  },
+  {
+    "id": "longcang",
+    "label": "龙藏手书",
+    "file": "assets/fonts/longcang/LongCang-Regular.ttf",
+    "source": "https://github.com/google/fonts/tree/main/ofl/longcang",
+    "download": "https://raw.githubusercontent.com/google/fonts/main/ofl/longcang/LongCang-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "license_file": "assets/fonts/longcang/OFL.txt",
+    "sha256": "e5bf2c3f24ef2327c6f136d8f73e2f9dfdf44896fdbeb35a9515f44777bb91bc",
+    "size": 5162508,
+    "family": "Long Cang"
+  },
+  {
+    "id": "serif",
+    "label": "思源宋体",
+    "file": "assets/fonts/serif/SourceHanSerifSC-Regular.otf",
+    "source": "https://github.com/adobe-fonts/source-han-serif",
+    "download": "https://raw.githubusercontent.com/adobe-fonts/source-han-serif/release/OTF/SimplifiedChinese/SourceHanSerifSC-Regular.otf",
+    "license": "SIL OFL 1.1",
+    "license_file": "assets/fonts/serif/OFL.txt",
+    "sha256": "78aa7a328fd974df2d688c8a9fd74a33d8334dfa84ab24d9d11efb2ffc464117",
+    "size": 24543332,
+    "family": "Source Han Serif SC"
+  },
+  {
+    "id": "xiaowei",
+    "label": "站酷小薇体",
+    "file": "assets/fonts/xiaowei/ZCOOLXiaoWei-Regular.ttf",
+    "source": "https://github.com/googlefonts/zcool-xiaowei",
+    "download": "https://raw.githubusercontent.com/google/fonts/main/ofl/zcoolxiaowei/ZCOOLXiaoWei-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "license_file": "assets/fonts/xiaowei/OFL.txt",
+    "sha256": "a42b620140f493db42f741351dfbf343c0936d58588ee8004b8b2a218d997ff1",
+    "size": 6313808,
+    "family": "ZCOOL XiaoWei"
+  },
+  {
+    "id": "huangyou",
+    "label": "站酷庆科黄油体",
+    "file": "assets/fonts/huangyou/ZCOOLQingKeHuangYou-Regular.ttf",
+    "source": "https://github.com/googlefonts/zcool-qingke-huangyou",
+    "download": "https://raw.githubusercontent.com/google/fonts/main/ofl/zcoolqingkehuangyou/ZCOOLQingKeHuangYou-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "license_file": "assets/fonts/huangyou/OFL.txt",
+    "sha256": "54f0c0df4308cd74cd0f2fd3494ae054dbc4a1fd6fa7d71f4807eb4cdd8b4136",
+    "size": 8328684,
+    "family": "ZCOOL QingKe HuangYou"
+  },
+  {
+    "id": "kuaile",
+    "label": "站酷快乐体",
+    "file": "assets/fonts/kuaile/ZCOOLKuaiLe-Regular.ttf",
+    "source": "https://github.com/googlefonts/zcool-kuaile",
+    "download": "https://raw.githubusercontent.com/google/fonts/main/ofl/zcoolkuaile/ZCOOLKuaiLe-Regular.ttf",
+    "license": "SIL OFL 1.1",
+    "license_file": "assets/fonts/kuaile/OFL.txt",
+    "sha256": "812a6fc1fe54b6d73a419245c32dfeba8aa33104d5be90d1cf6af082007cb71d",
+    "size": 1514968,
+    "family": "ZCOOL KuaiLe"
+  },
+  {
+    "id": "sans",
+    "label": "思源黑体粗体",
+    "file": "assets/fonts/sans/SourceHanSansSC-Bold.otf",
+    "source": "https://github.com/adobe-fonts/source-han-sans",
+    "download": "https://raw.githubusercontent.com/adobe-fonts/source-han-sans/release/OTF/SimplifiedChinese/SourceHanSansSC-Bold.otf",
+    "license": "SIL OFL 1.1",
+    "license_file": "assets/fonts/sans/OFL.txt",
+    "sha256": "df2b90f5bcc6d01dfc964cec5f6d535d6b6aebd26ed7fd79a9c1b3f2112fcb6b",
+    "size": 16963428,
+    "family": "Source Han Sans SC"
+  }
+]
