@@ -8031,7 +8031,7 @@ class CloneV2Engine:
                         rel_t = t_end
 
                     raw_seg_prompt = (
-                        f"{H3_SINGLE_SCREEN_LOCK_HEADER}；100%纯真人实拍无噪点动态画面！AI原片严禁生成任何背景音乐、配乐、弦乐或旋律BGM！\n"
+                        f"{H3_SINGLE_SCREEN_LOCK_HEADER}；保持100%纯真人实拍无噪点动态画面，画面里不要配任何背景音乐、配乐、弦乐或旋律BGM！\n"
                         f"全局方位与时间基准：所有左右方位均以观看者视角为准；全程实时 1.0 倍速原速直出，严禁慢动作拖拍。\n"
                         f"参考绑定：{'；'.join(pic_bindings)}。\n"
                         + "\n".join(beat_lines)

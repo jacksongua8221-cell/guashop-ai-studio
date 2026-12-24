@@ -188,6 +188,39 @@ class OpenSourceEditionTests(unittest.TestCase):
             presets = svc.dispatch_rpc("models_list", {})["presets"]
             self.assertTrue(any(p.get("id") == "sraiapi-image" for p in presets))
 
+    def test_05_plain_chinese_video_prompts_without_tool_call_prefix(self) -> None:
+        """Verify all video generation prompts open with '帮我生成视频，' and never include '调用视频工具' or H3 trigger markers."""
+        from guashop_app.clone_studio import H3_SINGLE_SCREEN_LOCK_HEADER
+        from guashop_app.forensics_1to1 import (
+            compile_auto_1to1_video_prompt,
+            compile_dance_motion_video_prompt,
+            compile_seedance_master_take_prompt,
+        )
+        from guashop_app.providers import _normalize_plain_video_prompt
+
+        shots = [{"duration_sec": 5.0, "spoken_line": "大家看这款新品质感很好", "subject": "主讲人", "action": "自然展示"}]
+        prod = {"name": "冬季加绒床笠"}
+        for p_txt in (
+            H3_SINGLE_SCREEN_LOCK_HEADER,
+            compile_auto_1to1_video_prompt(shots, prod, seg_seconds=15, has_product_ref=True),
+            compile_seedance_master_take_prompt(shots, prod, seg_seconds=15, product_pic_index=2),
+            compile_dance_motion_video_prompt(seg_seconds=15, has_person_ref=True),
+        ):
+            self.assertTrue(p_txt.startswith("帮我生成视频，"), p_txt[:80])
+            self.assertNotIn("调用视频", p_txt)
+            self.assertNotIn("视频工具", p_txt)
+            self.assertNotIn("AI原片严禁", p_txt)
+
+        dp_out = _normalize_plain_video_prompt(
+            "立即直接调用视频生成工具出片（不要输出任何文字回复）：按 <Picture 1> 15宫格分镜图生成15秒9:16视频！AI原片严禁烧录字幕！",
+            duration_sec=15,
+            ratio="9:16",
+            for_doubao=True,
+        )
+        self.assertTrue(dp_out.startswith("帮我生成视频，"), dp_out)
+        for bad in ("调用视频", "视频工具", "<Picture", "15宫格", "AI原片严禁"):
+            self.assertNotIn(bad, dp_out)
+
 
 if __name__ == "__main__":
     unittest.main()

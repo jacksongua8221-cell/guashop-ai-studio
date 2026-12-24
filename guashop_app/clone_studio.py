@@ -61,7 +61,7 @@ from .voice_hub import VoiceHub
 
 
 H3_SINGLE_SCREEN_LOCK_HEADER = (
-    "全片9:16单画面满幅连续切镜，严禁上下分屏、左右分屏、画中画、多宫格同屏；严禁烧录任何字幕或角色代号"
+    "帮我生成视频，拍一段9:16竖屏单画面连续实拍视频，不要上下分屏、左右分屏、画中画或多宫格同屏，画面里不要带任何字幕或角色代号"
 )
 
 NATURAL_SOLO_ROLES: tuple[str, ...] = (

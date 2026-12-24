@@ -145,6 +145,78 @@ STAGE_LABELS_CN: dict[str, str] = {
 
 _MASKED_SECRET_RE = re.compile(r"^\*{6,64}$")
 _PICTURE_TAG_RE = re.compile(r"<Picture\s*(\d+)\s*>", re.IGNORECASE)
+_TOOL_VIDEO_CALL_RE = re.compile(
+    r"(?:(?:立即直接|请?直接|立即|请)?(?:调用|使用)视频(?:生成)?(?:工具|功能|插件)(?:出片|生成视频|生成)?|(?:立即直接|请?直接|立即|请)?调用工具生成视频)(?:[（(][^）)\n]*[）)])?\s*[：:，,。!]?\s*",
+    re.IGNORECASE,
+)
+_PLAIN_VIDEO_HEAD_RE = re.compile(r"^\s*请?帮我生成(?:一段|一条|个)?视频")
+_DOUBAO_ANY_PIC_REF_RE = re.compile(
+    r"(?:"
+    r"`?\s*<\s*(?:picture|image|ref(?:erence)?(?:[\s_-]*image)?|参考图片?|图片?)\s*[-_#]?\s*([1-9]|1[0-2])\s*>\s*`?"
+    r"|"
+    r"`?\s*\[\s*(?:picture|image|ref(?:erence)?(?:[\s_-]*image)?)\s*[-_#]?\s*([1-9]|1[0-2])\s*\]\s*`?"
+    r"|"
+    r"@\s*(?:参考图片?|图片?|picture|image|ref)\s*[-_#]?\s*([1-9]|1[0-2])(?![0-9])"
+    r"|"
+    r"(?<![A-Za-z0-9])(?:Picture|Ref(?:erence)?\s+Image)\s*[-_#]?\s*([1-9]|1[0-2])(?![0-9])"
+    r")",
+    re.IGNORECASE,
+)
+_GRID_MARKER_CN_MAP: dict[str, str] = {"十五": "15", "十六": "16", "九": "9"}
+
+
+def _normalize_plain_video_prompt(
+    prompt_text: str,
+    *,
+    duration_sec: int = 15,
+    ratio: str = "9:16",
+    for_doubao: bool = False,
+) -> str:
+    """Ensure every video prompt opens with plain everyday Chinese `帮我生成视频，...`, never contains meta tool-call
+    phrases (`调用视频工具` / `立即直接调用视频生成工具`), and neutralizes H3 storyboard markers for Doubao gateways."""
+    text = _TOOL_VIDEO_CALL_RE.sub("", str(prompt_text or "")).strip()
+    text = text.replace("AI原片严禁", "画面里不要")
+
+    if for_doubao:
+        def _tu_repl(m: re.Match[str]) -> str:
+            idx = next((g for g in m.groups() if g), "1")
+            end_pos = m.end()
+            need_space = end_pos < len(text) and text[end_pos].isdigit()
+            return f"图{int(idx)} " if need_space else f"图{int(idx)}"
+
+        text = _DOUBAO_ANY_PIC_REF_RE.sub(_tu_repl, text)
+        text = re.sub(r"图(\d{1,2})\s*[（(]\s*图\1\s*[)）]", r"图\1", text)
+        text = re.sub(
+            r"【完整口播正文[｜|]唯一朗读依据】[\s\S]*?(?:正文[：:]\s*)([\s\S]+?)\s*$",
+            lambda m: (
+                "人物对着镜头自然清晰说出以下台词（只说一遍，不重读不漏字）：“"
+                + " ".join(ln.strip() for ln in (m.group(1) or "").strip().splitlines() if ln.strip()).strip("“”\"")
+                + "”"
+            )
+            if (m.group(1) or "").strip()
+            else "",
+            text,
+        )
+        text = text.replace("【完整口播正文", "【完整台词")
+        text = re.sub(r"(?m)^[ \t]*口播定位[：:][^\n]*不额外朗读[^\n]*\n?", "", text)
+        text = text.replace("口播定位：", "台词对应：").replace("口播定位:", "台词对应：")
+        text = re.sub(
+            r"(15|16|9|十五|十六|九)宫格(?:分镜)?",
+            lambda m: f"{_GRID_MARKER_CN_MAP.get(m.group(1), m.group(1))}格分镜",
+            text,
+        )
+
+    if not text:
+        return f"帮我生成视频，拍一段{int(duration_sec)}秒{ratio}真人实拍视频。"
+    if not _PLAIN_VIDEO_HEAD_RE.search(text):
+        text = re.sub(r"^\s*请?生成视频\s*[：:，,。!]?\s*", "", text).strip()
+        if not text:
+            text = f"帮我生成视频，拍一段{int(duration_sec)}秒{ratio}真人实拍视频。"
+        elif text.startswith("【"):
+            text = f"帮我生成视频，拍一段{int(duration_sec)}秒{ratio}真人实拍视频。\n{text}"
+        else:
+            text = f"帮我生成视频，{text}"
+    return text
 
 UPLOAD_ID_TTL_SECONDS = 30 * 60.0
 _UPLOAD_CACHE_LOCK = threading.RLock()
@@ -3326,10 +3398,10 @@ class ModelHub:
                     f"参数校验失败：提示词引用了 <Picture {n}>，但当前仅提供了 {len(resolved_imgs)} 张参考图（未上传、未扣费）"
                 )
 
-        eff_prompt = raw_prompt
+        eff_prompt = _normalize_plain_video_prompt(raw_prompt, duration_sec=seconds, ratio=ratio, for_doubao=False)
         if resolved_imgs and not pic_nums:
             tags = "、".join(f"<Picture {i + 1}>" for i in range(len(resolved_imgs)))
-            eff_prompt = f"参考素材绑定：{tags} 为本次提供的参考图片，请严格保持产品外观与画面主体一致。\n{raw_prompt}"
+            eff_prompt = f"{eff_prompt}\n参考图片说明：{tags} 为本次提供的参考图片，请保持产品外观与画面主体一致。"
         if len(eff_prompt) > 20000:
             raise _validation_error(f"参数校验失败：视频提示词长度（{len(eff_prompt)} 字符）超过 20000 上限（未上传、未扣费）")
 
@@ -3501,15 +3573,15 @@ class ModelHub:
                     raise RuntimeError("MiniMax H3 未返回有效 task_id")
 
             elif protocol == "ark_video":
-                ark_prompt = _PICTURE_TAG_RE.sub(lambda m: f"图{m.group(1)}", eff_prompt)
+                ark_prompt = _normalize_plain_video_prompt(eff_prompt, duration_sec=seconds, ratio=ratio, for_doubao=True)
                 content_list = [{"type": "text", "text": ark_prompt}]
-                prompt_head_no_ban = re.sub(r"严禁[^！!。\n]*", "", ark_prompt[:240])
+                prompt_head_no_ban = re.sub(r"(?:严禁|不要|禁止|切勿|不得)[^！!。\n]*", "", ark_prompt[:240])
                 for idx_im, img_p in enumerate(resolved_imgs[:5]):
                     uri = _encode_image_ref_data_uri(img_p)
                     stem_l = img_p.stem.lower()
                     is_collage_grid = (
                         any(gk in stem_l for gk in ("15grid", "16grid", "9grid", "clean_layout"))
-                        or bool(re.search(r"(?:15|16|9|九|十五|十六)宫格", prompt_head_no_ban))
+                        or bool(re.search(r"(?:15|16|9|九|十五|十六)(?:宫格|格分镜)", prompt_head_no_ban))
                     )
                     img_role = "reference_image" if (idx_im > 0 or is_collage_grid) else "first_frame"
                     content_list.append({"type": "image_url", "image_url": {"url": uri}, "role": img_role})
@@ -3558,7 +3630,7 @@ class ModelHub:
                     ("21:9", "720p"): "1680x720",
                     ("21:9", "1080p"): "2520x1080",
                 }
-                dp_prompt = _PICTURE_TAG_RE.sub(lambda m: f"图{m.group(1)}", eff_prompt)
+                dp_prompt = _normalize_plain_video_prompt(eff_prompt, duration_sec=eff_sec, ratio=ratio, for_doubao=True)
                 body = {
                     "model": v_mod,
                     "prompt": dp_prompt,
