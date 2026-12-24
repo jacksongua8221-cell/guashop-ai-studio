@@ -150,19 +150,147 @@ _TOOL_VIDEO_CALL_RE = re.compile(
     re.IGNORECASE,
 )
 _PLAIN_VIDEO_HEAD_RE = re.compile(r"^\s*请?帮我生成(?:一段|一条|个)?视频")
-_DOUBAO_ANY_PIC_REF_RE = re.compile(
+_ANY_UPSTREAM_VID_REF_RE = re.compile(
+    r"(?:<<<\s*video_\d+\s*>>>|@\s*(?:视频|video|vid)\s*\d*)",
+    re.IGNORECASE,
+)
+_ANY_UPSTREAM_IMG_REF_RE = re.compile(
     r"(?:"
-    r"`?\s*<\s*(?:picture|image|ref(?:erence)?(?:[\s_-]*image)?|参考图片?|图片?)\s*[-_#]?\s*([1-9]|1[0-2])\s*>\s*`?"
+    r"`?[ \t]*<\s*(?:picture|image|ref(?:erence)?(?:[\s_-]*image)?|参考图片?|图片?)\s*[-_#]?\s*([1-9]|1[0-2])\s*>[ \t]*`?"
     r"|"
-    r"`?\s*\[\s*(?:picture|image|ref(?:erence)?(?:[\s_-]*image)?)\s*[-_#]?\s*([1-9]|1[0-2])\s*\]\s*`?"
+    r"`?[ \t]*\[\s*(?:picture|image|ref(?:erence)?(?:[\s_-]*image)?)\s*[-_#]?\s*([1-9]|1[0-2])\s*\][ \t]*`?"
     r"|"
-    r"@\s*(?:参考图片?|图片?|picture|image|ref)\s*[-_#]?\s*([1-9]|1[0-2])(?![0-9])"
+    r"<<<\s*image_([1-9]|1[0-2])\s*>>>"
+    r"|"
+    r"@\s*(?:参考图片?|图片?|picture|image|img|ref)\s*[-_#]?\s*([1-9]|1[0-2])(?![0-9])"
+    r"|"
+    r"@\s*(?:参考图片?|图片)(?![0-9A-Za-z])"
     r"|"
     r"(?<![A-Za-z0-9])(?:Picture|Ref(?:erence)?\s+Image)\s*[-_#]?\s*([1-9]|1[0-2])(?![0-9])"
     r")",
     re.IGNORECASE,
 )
+_CN_NUMBERED_REF_FOR_H3_RE = re.compile(
+    r"(?:第\s*([1-9])\s*张参考图片?|参考图片?\s*([1-9])(?![0-9]|\s*(?:格|秒|帧|分钟|倍)))"
+)
 _GRID_MARKER_CN_MAP: dict[str, str] = {"十五": "15", "十六": "16", "九": "9"}
+
+
+def is_h3_picture_upstream(prof: dict[str, Any] | None) -> bool:
+    """Return True ONLY when upstream is MiniMax H3 (`protocol == 'minimax_video'`), which binds `<Picture N>`.
+    Doubao (`doubao_pool_video` / `doubao-pool-image`) and all other models (Seedance, Seedream, Gemini, OpenAI,
+    Sub2API, Codex, Motion APIs) use plain Chinese `参考图` / `参考图1` with zero `<Picture N>` and zero `@参考图`."""
+    if not isinstance(prof, dict):
+        return False
+    return str(prof.get("protocol") or "").strip().lower() == "minimax_video"
+
+
+def adapt_prompt_for_upstream(
+    prompt_text: str,
+    *,
+    for_h3: bool = False,
+    ref_count: int = 0,
+    is_video: bool = False,
+    duration_sec: int = 15,
+    ratio: str = "9:16",
+) -> str:
+    """Adapt reference-image mentions and video headers strictly to the target upstream:
+    - MiniMax H3 (`for_h3=True`): `<Picture 1>`, `<Picture 2>`, ...
+    - Doubao & all other models (`for_h3=False`): plain `参考图` (when 1 ref) or `参考图1`、`参考图2` (when 2+ refs),
+      stripping all `<Picture N>` and `@参考图` / `@图片` / `@视频` symbols."""
+    text = _TOOL_VIDEO_CALL_RE.sub("", str(prompt_text or "")).strip()
+    text = text.replace("AI原片严禁", "画面里不要")
+    text = _ANY_UPSTREAM_VID_REF_RE.sub("原参考视频", text)
+    eff_refs = max(0, int(ref_count or 0))
+
+    if for_h3:
+        def _h3_repl(m: re.Match[str]) -> str:
+            raw_n = next((g for g in m.groups() if g), "1")
+            idx = max(1, int(raw_n))
+            if eff_refs > 0:
+                idx = min(eff_refs, idx)
+            return f"<Picture {idx}>"
+
+        text = _ANY_UPSTREAM_IMG_REF_RE.sub(_h3_repl, text)
+
+        def _cn_to_h3_repl(m: re.Match[str]) -> str:
+            raw_n = m.group(1) or m.group(2) or "1"
+            idx = max(1, int(raw_n))
+            if eff_refs > 0 and idx > eff_refs:
+                return m.group(0)
+            return f"<Picture {idx}>"
+
+        text = _CN_NUMBERED_REF_FOR_H3_RE.sub(_cn_to_h3_repl, text)
+    else:
+        mentioned_slots: list[int] = []
+        for m_scan in _ANY_UPSTREAM_IMG_REF_RE.finditer(text):
+            g_val = next((g for g in m_scan.groups() if g), "1")
+            mentioned_slots.append(max(1, int(g_val)))
+        for m_cn in re.finditer(r"参考图片?\s*([1-9])(?![0-9])", text):
+            mentioned_slots.append(int(m_cn.group(1)))
+        max_slot = max(mentioned_slots) if mentioned_slots else (1 if eff_refs <= 1 else eff_refs)
+        use_numbered = (eff_refs >= 2) or (max_slot >= 2)
+
+        def _plain_ref_repl(m: re.Match[str]) -> str:
+            raw_n = next((g for g in m.groups() if g), "1")
+            idx = max(1, int(raw_n))
+            if eff_refs > 0:
+                idx = min(eff_refs, idx)
+            tok = f"参考图{idx}" if use_numbered else "参考图"
+            end_pos = m.end()
+            need_space = end_pos < len(text) and text[end_pos].isdigit()
+            return f"{tok} " if need_space else tok
+
+        text = _ANY_UPSTREAM_IMG_REF_RE.sub(_plain_ref_repl, text)
+        text = re.sub(r"(参考图\d*)\s*[（(]\s*\1\s*[)）]", r"\1", text)
+        text = re.sub(r"(?<![A-Za-z0-9])参考\s+(参考图\d*)", r"按\1", text)
+
+        if is_video:
+            text = re.sub(
+                r"【完整口播正文[｜|]唯一朗读依据】[\s\S]*?(?:正文[：:]\s*)([\s\S]+?)\s*$",
+                lambda m: (
+                    "人物对着镜头自然清晰说出以下台词（只说一遍，不重读不漏字）：“"
+                    + " ".join(ln.strip() for ln in (m.group(1) or "").strip().splitlines() if ln.strip()).strip("“”\"")
+                    + "”"
+                )
+                if (m.group(1) or "").strip()
+                else "",
+                text,
+            )
+            text = text.replace("【完整口播正文", "【完整台词")
+            text = re.sub(r"(?m)^[ \t]*口播定位[：:][^\n]*不额外朗读[^\n]*\n?", "", text)
+            text = text.replace("口播定位：", "台词对应：").replace("口播定位:", "台词对应：")
+            text = re.sub(
+                r"(15|16|9|十五|十六|九)宫格(?:分镜)?",
+                lambda m: f"{_GRID_MARKER_CN_MAP.get(m.group(1), m.group(1))}格分镜",
+                text,
+            )
+
+    if is_video:
+        if not text:
+            text = f"帮我生成视频，拍一段{int(duration_sec)}秒{ratio}真人实拍视频。"
+        elif not _PLAIN_VIDEO_HEAD_RE.search(text):
+            text = re.sub(r"^\s*请?生成视频\s*[：:，,。!]?\s*", "", text).strip()
+            if not text:
+                text = f"帮我生成视频，拍一段{int(duration_sec)}秒{ratio}真人实拍视频。"
+            elif text.startswith("【"):
+                text = f"帮我生成视频，拍一段{int(duration_sec)}秒{ratio}真人实拍视频。\n{text}"
+            else:
+                text = f"帮我生成视频，{text}"
+
+        if eff_refs > 0:
+            if for_h3:
+                if "<Picture " not in text and "<picture " not in text.lower():
+                    tags = "、".join(f"<Picture {i + 1}>" for i in range(eff_refs))
+                    text = f"{text}\n参考图片说明：{tags} 为本次提供的参考图片，请保持产品外观与画面主体一致。"
+            else:
+                if "参考图" not in text and not re.search(r"第[一二三四五1-9]张.*图", text):
+                    if eff_refs == 1:
+                        text = f"{text}\n补充说明：请严格按上传的参考图保持商品外观与画面主体一致。"
+                    else:
+                        text = f"{text}\n补充说明：参考图1至参考图{eff_refs}为本次上传的参考图片，请严格保持商品外观与画面主体一致。"
+
+    return text
 
 
 def _normalize_plain_video_prompt(
@@ -171,52 +299,17 @@ def _normalize_plain_video_prompt(
     duration_sec: int = 15,
     ratio: str = "9:16",
     for_doubao: bool = False,
+    ref_count: int = 0,
 ) -> str:
-    """Ensure every video prompt opens with plain everyday Chinese `帮我生成视频，...`, never contains meta tool-call
-    phrases (`调用视频工具` / `立即直接调用视频生成工具`), and neutralizes H3 storyboard markers for Doubao gateways."""
-    text = _TOOL_VIDEO_CALL_RE.sub("", str(prompt_text or "")).strip()
-    text = text.replace("AI原片严禁", "画面里不要")
-
-    if for_doubao:
-        def _tu_repl(m: re.Match[str]) -> str:
-            idx = next((g for g in m.groups() if g), "1")
-            end_pos = m.end()
-            need_space = end_pos < len(text) and text[end_pos].isdigit()
-            return f"图{int(idx)} " if need_space else f"图{int(idx)}"
-
-        text = _DOUBAO_ANY_PIC_REF_RE.sub(_tu_repl, text)
-        text = re.sub(r"图(\d{1,2})\s*[（(]\s*图\1\s*[)）]", r"图\1", text)
-        text = re.sub(
-            r"【完整口播正文[｜|]唯一朗读依据】[\s\S]*?(?:正文[：:]\s*)([\s\S]+?)\s*$",
-            lambda m: (
-                "人物对着镜头自然清晰说出以下台词（只说一遍，不重读不漏字）：“"
-                + " ".join(ln.strip() for ln in (m.group(1) or "").strip().splitlines() if ln.strip()).strip("“”\"")
-                + "”"
-            )
-            if (m.group(1) or "").strip()
-            else "",
-            text,
-        )
-        text = text.replace("【完整口播正文", "【完整台词")
-        text = re.sub(r"(?m)^[ \t]*口播定位[：:][^\n]*不额外朗读[^\n]*\n?", "", text)
-        text = text.replace("口播定位：", "台词对应：").replace("口播定位:", "台词对应：")
-        text = re.sub(
-            r"(15|16|9|十五|十六|九)宫格(?:分镜)?",
-            lambda m: f"{_GRID_MARKER_CN_MAP.get(m.group(1), m.group(1))}格分镜",
-            text,
-        )
-
-    if not text:
-        return f"帮我生成视频，拍一段{int(duration_sec)}秒{ratio}真人实拍视频。"
-    if not _PLAIN_VIDEO_HEAD_RE.search(text):
-        text = re.sub(r"^\s*请?生成视频\s*[：:，,。!]?\s*", "", text).strip()
-        if not text:
-            text = f"帮我生成视频，拍一段{int(duration_sec)}秒{ratio}真人实拍视频。"
-        elif text.startswith("【"):
-            text = f"帮我生成视频，拍一段{int(duration_sec)}秒{ratio}真人实拍视频。\n{text}"
-        else:
-            text = f"帮我生成视频，{text}"
-    return text
+    """Backward-compatible helper delegating to `adapt_prompt_for_upstream`."""
+    return adapt_prompt_for_upstream(
+        prompt_text,
+        for_h3=(not for_doubao),
+        ref_count=ref_count,
+        is_video=True,
+        duration_sec=duration_sec,
+        ratio=ratio,
+    )
 
 UPLOAD_ID_TTL_SECONDS = 30 * 60.0
 _UPLOAD_CACHE_LOCK = threading.RLock()
@@ -1930,6 +2023,8 @@ class ModelHub:
 
         raw_imgs = image_paths if image_paths is not None else images
         imgs = [Path(p) for p in (raw_imgs or []) if p and Path(p).is_file()]
+        if imgs:
+            clean_prompt = adapt_prompt_for_upstream(clean_prompt, for_h3=False, ref_count=len(imgs), is_video=False)
         try:
             prof, key = self._resolve_profile("text", profile_id, prefer_vision=bool(imgs))
         except LookupError:
@@ -2118,6 +2213,7 @@ class ModelHub:
             if isinstance(raw_refs, (str, Path)):
                 raw_refs = [str(raw_refs)]
             refs = [str(Path(r).resolve()) for r in raw_refs if r and Path(r).is_file()]
+            prompt = adapt_prompt_for_upstream(prompt, for_h3=False, ref_count=len(refs), is_video=False)
             job_entry: dict[str, Any] = {
                 "id": str(item.get("id") or f"job_{idx}"),
                 "prompt": prompt,
@@ -2208,6 +2304,7 @@ class ModelHub:
         # Sub2API (`sraiapi.com`) / Gemini Flash-Image strictly limits `flash-image` to <= 3 reference images
         max_refs_cap = 3 if ("flash-image" in model_low and not is_dp_pool) else (6 if protocol == "gemini" else 5)
         ref_files = raw_ref_files[:max_refs_cap]
+        clean_prompt = adapt_prompt_for_upstream(clean_prompt, for_h3=False, ref_count=len(ref_files), is_video=False)
         packed_refs: list[tuple[Path, bytes, str, str, str, str]] = []
         for rf in ref_files:
             r_bytes, r_mime, r_ext = _prepare_compact_ref_bytes(rf, max_edge=1536, quality=88)
@@ -2460,11 +2557,7 @@ class ModelHub:
                 req_size = resolution or size or ("1080x1920" if is_dp_pool else "1024x1536")
                 if is_dp_pool and req_size == "1024x1536":
                     req_size = "1080x1920"
-                eff_im_prompt = (
-                    re.sub(r"<(?:Picture|Image)\s*(\d+)\s*>", lambda m: f"图{m.group(1)}", clean_prompt, flags=re.IGNORECASE)
-                    if is_dp_pool
-                    else clean_prompt
-                )
+                eff_im_prompt = clean_prompt
                 body = {"model": eff_im_mod, "prompt": eff_im_prompt, "size": req_size}
 
                 use_openai_edits = (protocol == "images") and (not is_dp_pool) and bool(packed_refs)
@@ -3344,6 +3437,16 @@ class ModelHub:
             "reused_cached": False,
         }
 
+    def is_h3_video_profile(self, profile_id: str = "") -> bool:
+        """Return True ONLY when the active/requested video profile resolves to MiniMax H3 (`minimax_video`)."""
+        try:
+            dp_meta = self._doubao_pool_meta()
+            prefer_wn = not bool(dp_meta.get("enabled") and dp_meta.get("takeover_all", True))
+            prof, _ = self._resolve_profile("video", str(profile_id or "").strip(), prefer_wenew=prefer_wn)
+            return is_h3_picture_upstream(prof)
+        except Exception:
+            return False
+
     def submit_and_poll_h3_video(
         self,
         *,
@@ -3398,23 +3501,27 @@ class ModelHub:
                     f"参数校验失败：提示词引用了 <Picture {n}>，但当前仅提供了 {len(resolved_imgs)} 张参考图（未上传、未扣费）"
                 )
 
-        eff_prompt = _normalize_plain_video_prompt(raw_prompt, duration_sec=seconds, ratio=ratio, for_doubao=False)
-        if resolved_imgs and not pic_nums:
-            tags = "、".join(f"<Picture {i + 1}>" for i in range(len(resolved_imgs)))
-            eff_prompt = f"{eff_prompt}\n参考图片说明：{tags} 为本次提供的参考图片，请保持产品外观与画面主体一致。"
-        if len(eff_prompt) > 20000:
-            raise _validation_error(f"参数校验失败：视频提示词长度（{len(eff_prompt)} 字符）超过 20000 上限（未上传、未扣费）")
-
-        # 2. Check idempotent `paid-video-jobs` ledger first — strictly gated by content fingerprint
-        # so circle-inpainted grids, edited prompts, or model/quality switches NEVER return a stale cached MP4!
+        # 2. Resolve target upstream profile first so H3 uses `<Picture N>` while Doubao & other models use `参考图` / `参考图N`
         dp_meta = self._doubao_pool_meta()
         prefer_wn = not bool(dp_meta.get("enabled") and dp_meta.get("takeover_all", True))
         prof_preview_id = str(profile_id or "").strip()
+        prof_cand: dict[str, Any] | None = None
         try:
             prof_cand, _ = self._resolve_profile("video", prof_preview_id, prefer_wenew=prefer_wn)
             eff_prof_sig = str(prof_cand.get("id") or prof_preview_id)
         except Exception:
             eff_prof_sig = prof_preview_id
+
+        eff_prompt = adapt_prompt_for_upstream(
+            raw_prompt,
+            for_h3=is_h3_picture_upstream(prof_cand),
+            ref_count=len(resolved_imgs),
+            is_video=True,
+            duration_sec=seconds,
+            ratio=ratio,
+        )
+        if len(eff_prompt) > 20000:
+            raise _validation_error(f"参数校验失败：视频提示词长度（{len(eff_prompt)} 字符）超过 20000 上限（未上传、未扣费）")
 
         sig_hasher = hashlib.sha1()
         sig_hasher.update(f"{eff_prof_sig}|{eff_quality}|{seconds}|{ratio}|".encode("utf-8"))
@@ -3457,6 +3564,14 @@ class ModelHub:
         prof, api_key = self._resolve_profile("video", profile_id, prefer_wenew=prefer_wn)
         protocol = prof["protocol"]
         base = str(prof["base"]).rstrip("/")
+        eff_prompt = adapt_prompt_for_upstream(
+            raw_prompt,
+            for_h3=is_h3_picture_upstream(prof),
+            ref_count=len(resolved_imgs),
+            is_video=True,
+            duration_sec=seconds,
+            ratio=ratio,
+        )
 
         default_dir = OUTPUTS / "AI视频缓存"
         default_dir.mkdir(parents=True, exist_ok=True)
@@ -3573,7 +3688,14 @@ class ModelHub:
                     raise RuntimeError("MiniMax H3 未返回有效 task_id")
 
             elif protocol == "ark_video":
-                ark_prompt = _normalize_plain_video_prompt(eff_prompt, duration_sec=seconds, ratio=ratio, for_doubao=True)
+                ark_prompt = adapt_prompt_for_upstream(
+                    raw_prompt,
+                    for_h3=False,
+                    ref_count=min(5, len(resolved_imgs)),
+                    is_video=True,
+                    duration_sec=seconds,
+                    ratio=ratio,
+                )
                 content_list = [{"type": "text", "text": ark_prompt}]
                 prompt_head_no_ban = re.sub(r"(?:严禁|不要|禁止|切勿|不得)[^！!。\n]*", "", ark_prompt[:240])
                 for idx_im, img_p in enumerate(resolved_imgs[:5]):
@@ -3630,7 +3752,14 @@ class ModelHub:
                     ("21:9", "720p"): "1680x720",
                     ("21:9", "1080p"): "2520x1080",
                 }
-                dp_prompt = _normalize_plain_video_prompt(eff_prompt, duration_sec=eff_sec, ratio=ratio, for_doubao=True)
+                dp_prompt = adapt_prompt_for_upstream(
+                    raw_prompt,
+                    for_h3=False,
+                    ref_count=min(5, len(resolved_imgs)),
+                    is_video=True,
+                    duration_sec=eff_sec,
+                    ratio=ratio,
+                )
                 body = {
                     "model": v_mod,
                     "prompt": dp_prompt,
@@ -4353,6 +4482,9 @@ class ModelHub:
         base = normalize_base_url(prof["base"])
         host_low = base.lower()
         model_name = str(prof.get("model") or "wan2.2-animate-move").strip()
+        if prompt:
+            has_sc = bool(scene_image_path and Path(scene_image_path).is_file())
+            prompt = adapt_prompt_for_upstream(prompt, for_h3=False, ref_count=(2 if has_sc else 1), is_video=False)
         if on_progress:
             on_progress({"progress": 30, "phase": f"正在提交外接逐帧动作驱动 API（{prof['name']}）…"})
 

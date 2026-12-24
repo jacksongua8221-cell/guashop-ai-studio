@@ -60,6 +60,7 @@ from .forensics_1to1 import (
     compile_dance_motion_15grid_prompt,
     compile_dance_motion_video_prompt,
     compile_seedance_master_take_prompt,
+    format_upstream_ref_tag,
     compute_popost_speech_budget,
     count_spoken_units,
     evaluate_popost_4d_replication_score,
@@ -270,6 +271,7 @@ def normalize_mention_tokens(
         "ui_prompt": _tidy(_fmt_img("@图片{}", ui_out)),
         "canonical_prompt": _tidy(_fmt_img("<<<image_{}>>>", canon_out)),
         "h3_prompt": _tidy(_fmt_img("<Picture {}>", h3_out)),
+        "ref_prompt": _tidy(_fmt_img("参考图{}", h3_out)),
         "clean_text": _tidy(_fmt_img("", clean_out)),
     }
 
@@ -7488,12 +7490,14 @@ class CloneV2Engine:
         resolved_prof: dict[str, Any] | None = None
         is_doubao_pool = False
         is_seedance_family = False
+        is_h3_video_upstream = False
         if not use_local_kb:
             try:
                 dp_meta = self.model_hub._doubao_pool_meta() if hasattr(self.model_hub, "_doubao_pool_meta") else {}
                 prefer_wn = not bool(dp_meta.get("enabled") and dp_meta.get("takeover_all", True))
                 resolved_prof, _ = self.model_hub._resolve_profile("video", v_prof_req, prefer_wenew=prefer_wn)
                 prof_proto = str(resolved_prof.get("protocol") or "").strip().lower()
+                is_h3_video_upstream = prof_proto == "minimax_video"
                 is_doubao_pool = (
                     prof_proto == "doubao_pool_video"
                     or "doubao-pool" in str(resolved_prof.get("id") or "")
@@ -7982,6 +7986,7 @@ class CloneV2Engine:
                         seg_seconds=seg_seconds,
                         extra_hint=str(run.get("mention_prompt") or ""),
                         has_person_ref=bool(len(ref_imgs) >= 2),
+                        for_h3=is_h3_video_upstream,
                     )
                 elif use_seedance_sitting_take:
                     has_sec_ang = bool(sitting_mid_anchor and len(ref_imgs) >= 2)
@@ -7994,6 +7999,7 @@ class CloneV2Engine:
                         product_pic_index=(prod_slot_idx if has_prod_slot else 0),
                         has_second_sitting_pic=has_sec_ang,
                         use_unified_tts=use_unified_tts,
+                        for_h3=is_h3_video_upstream,
                     )
                 elif used_auto_15grid:
                     seg_prompt = compile_auto_1to1_video_prompt(
@@ -8004,14 +8010,22 @@ class CloneV2Engine:
                         use_unified_tts=use_unified_tts,
                         single_screen_header=H3_SINGLE_SCREEN_LOCK_HEADER,
                         clean_layout_path=eff_orig_layout,
+                        for_h3=is_h3_video_upstream,
                     )
                 else:
-                    pic_bindings = ["<Picture 1> 为本段分镜构图与人物景别基准图"]
+                    tot_fb_refs = max(1, len(ref_imgs))
+                    fb_tag1 = format_upstream_ref_tag(1, total_refs=tot_fb_refs, for_h3=is_h3_video_upstream)
+                    pic_bindings = [f"{fb_tag1} 为本段分镜构图与人物景别基准图"]
                     for r_i in range(1, len(ref_imgs)):
+                        r_tag = format_upstream_ref_tag(r_i + 1, total_refs=tot_fb_refs, for_h3=is_h3_video_upstream)
                         pic_bindings.append(
-                            f"<Picture {r_i + 1}> 为目标商品实物参考原图（严格 1:1 复刻对应参考原图的几何形状、颜色材质与表面原貌，原图无字则保持纯净无字，不重绘变形）"
+                            f"{r_tag} 为目标商品实物原图（严格 1:1 复刻对应商品原图的几何形状、颜色材质与表面原貌，原图无字则保持纯净无字，不重绘变形）"
                         )
-                    prod_ref_tag = "<Picture 2>" if (grp_has_prod and len(ref_imgs) >= 2) else (f"「{prod['name']}」" if str(prod.get("name") or "").strip() else "目标商品")
+                    prod_ref_tag = (
+                        format_upstream_ref_tag(2, total_refs=tot_fb_refs, for_h3=is_h3_video_upstream)
+                        if (grp_has_prod and len(ref_imgs) >= 2)
+                        else (f"「{prod['name']}」" if str(prod.get("name") or "").strip() else "目标商品")
+                    )
                     beat_lines: list[str] = []
                     rel_t = 0.0
                     grp_scale = seg_seconds / max(0.5, grp_dur_f)

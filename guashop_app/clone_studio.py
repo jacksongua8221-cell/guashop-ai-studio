@@ -1176,6 +1176,8 @@ class CloneStudio:
         product_refs = [p for p in (anti_refs.get("product_refs") or []) if Path(p).is_file()][:4]
 
         variants = run_data.get("variants") or []
+        req_v_prof_id = str(clone_cfg.get("video_profile_id") or "")
+        is_h3_up = bool(hasattr(self.model_hub, "is_h3_video_profile") and self.model_hub.is_h3_video_profile(req_v_prof_id))
         seg_tasks: list[dict[str, Any]] = []
         for v_idx, variant in enumerate(variants):
             for s_idx, seg in enumerate(variant.get("segments") or []):
@@ -1184,6 +1186,7 @@ class CloneStudio:
                     seg=seg,
                     persona_anchor=persona_refs[0] if persona_refs else "",
                     product_refs=product_refs,
+                    for_h3=is_h3_up,
                 )
                 seg["h3_refs"] = h3_refs
                 seg["h3_prompt"] = h3_prompt
@@ -2316,27 +2319,40 @@ class CloneStudio:
         persona_anchor: str,
         product_refs: list[str],
         include_persona_in_h3: bool = False,
+        for_h3: bool = False,
     ) -> tuple[list[str], str]:
-        """Build strictly non-polluted H3 reference list (`[15-grid, clean_product_refs[:2]]`, zero portrait card!) to prevent split-screen."""
+        """Build strictly non-polluted video reference list (`[15-grid, clean_product_refs[:2]]`, zero portrait card!)
+        using `<Picture N>` ONLY for MiniMax H3 and `参考图` / `参考图N` for Doubao & other upstreams."""
         refs: list[str] = [str(seg["storyboard_path"])]
-        pic_legend: list[str] = ["`<Picture 1>` 为本段15宫格分镜叙事顺序与人物场景锁定参考（仅供单画面连续切镜参考，严禁把多宫格或分屏拍进画面）"]
-
-        persona_pic_tag = ""
+        persona_idx = 0
         if include_persona_in_h3 and persona_anchor and Path(persona_anchor).is_file():
             refs.append(persona_anchor)
-            persona_pic_tag = f"<Picture {len(refs)}>"
-            pic_legend.append(f"`{persona_pic_tag}` 为出镜主讲人物形象锚点")
+            persona_idx = len(refs)
 
-        prod_pic_tags: list[str] = []
+        prod_indices: list[int] = []
         for pr in product_refs[:2]:
             if Path(pr).is_file() and pr not in refs:
                 refs.append(pr)
-                tag = f"<Picture {len(refs)}>"
-                prod_pic_tags.append(tag)
-        if prod_pic_tags:
-            pic_legend.append(f"`{' / '.join(prod_pic_tags)}` 为「{prod['name']}」真实商品外观与微距结构强约束参考")
+                prod_indices.append(len(refs))
 
-        prod_ref_str = "、".join(prod_pic_tags) if prod_pic_tags else "<Picture 1>"
+        tot_r = len(refs)
+
+        def _slot_tag(idx_n: int) -> str:
+            if for_h3:
+                return f"<Picture {idx_n}>"
+            return "参考图" if (tot_r <= 1 and idx_n <= 1) else f"参考图{idx_n}"
+
+        grid_tag = _slot_tag(1)
+        pic_legend: list[str] = [f"{grid_tag} 为本段15格分镜叙事顺序与人物场景锁定参考（仅供单画面连续切镜参考，不要把多宫格或分屏拍进画面）"]
+        persona_pic_tag = _slot_tag(persona_idx) if persona_idx > 0 else ""
+        if persona_pic_tag:
+            pic_legend.append(f"{persona_pic_tag} 为出镜主讲人物形象锚点")
+
+        prod_pic_tags: list[str] = [_slot_tag(pi) for pi in prod_indices]
+        if prod_pic_tags:
+            pic_legend.append(f"{' / '.join(prod_pic_tags)} 为「{prod['name']}」真实商品外观与微距结构强约束参考")
+
+        prod_ref_str = "、".join(prod_pic_tags) if prod_pic_tags else grid_tag
         shot_lines: list[str] = []
         for idx, sh in enumerate(seg.get("shots") or []):
             p_start = min(15, idx * max(1, 15 // max(1, len(seg["shots"]))) + 1)
@@ -2346,7 +2362,7 @@ class CloneStudio:
             speaker = sanitize_role_name(sh.get("speaker") or "年轻博主")
             spoken = sanitize_natural_role_text(sh.get("spoken_line") or "")
             shot_lines.append(
-                f"- {sh['start_sec']:.1f}s–{sh['end_sec']:.1f}s（对应 <Picture 1> 第{p_start}-{p_end}格，参考 {ref_cite}）："
+                f"- {sh['start_sec']:.1f}s–{sh['end_sec']:.1f}s（对应 {grid_tag} 第{p_start}-{p_end}格，按 {ref_cite}）："
                 f"{sh['camera']}，{speaker}自然口播：“{spoken}”"
             )
 

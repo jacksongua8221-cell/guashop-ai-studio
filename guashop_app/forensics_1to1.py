@@ -1254,16 +1254,51 @@ def _is_no_face_closeup_shot(shot: dict[str, Any]) -> bool:
     return False
 
 
-def build_shot_physical_coord_clause(shot: dict[str, Any], product_name: str, product_ref_tag: str = "<Picture 2>") -> str:
+def format_upstream_ref_tag(slot_idx: int, *, total_refs: int = 2, for_h3: bool = False) -> str:
+    """Format an image reference slot strictly by target upstream:
+    - MiniMax H3 (`for_h3=True`): `<Picture 1>`, `<Picture 2>`...
+    - Doubao & all other models (`for_h3=False`): `参考图` (when 1 ref) or `参考图1`、`参考图2` (when 2+ refs)."""
+    idx = max(1, int(slot_idx or 1))
+    if for_h3:
+        return f"<Picture {idx}>"
+    return "参考图" if (int(total_refs or 0) <= 1 and idx <= 1) else f"参考图{idx}"
+
+
+def _clean_extra_hint_mentions(hint: str, *, total_refs: int = 2, for_h3: bool = False) -> str:
+    s = str(hint or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"(?:<<<\s*video_\d+\s*>>>|@\s*(?:视频|video|vid)\s*\d*)", "原参考视频", s, flags=re.IGNORECASE)
+    s = re.sub(
+        r"(?:`?\s*<\s*(?:picture|image)\s*(\d+)\s*>\s*`?|<<<\s*image_(\d+)\s*>>>|@\s*(?:参考图片?|图片?|image|img|picture|ref)\s*(\d+))",
+        lambda m: format_upstream_ref_tag(int(m.group(1) or m.group(2) or m.group(3) or 1), total_refs=total_refs, for_h3=for_h3),
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r"@\s*(?:参考图片?|图片)(?![0-9A-Za-z])",
+        format_upstream_ref_tag(1, total_refs=total_refs, for_h3=for_h3),
+        s,
+    )
+    return s.strip()
+
+
+def build_shot_physical_coord_clause(shot: dict[str, Any], product_name: str, product_ref_tag: str = "参考图2") -> str:
     """Compile a single shot's `10%` physical coordinates & strict `product_in_frame` / `no_face_closeup` gate."""
     coords = shot.get("coords_10pct") or {}
     scale_lbl = str(coords.get("shot_scale") or "单人半身中近景")
     cam_m = str(shot.get("camera_motion") or "固定机位稳拍")
     no_face = _is_no_face_closeup_shot(shot)
 
-    has_pic_ref = str(product_ref_tag or "").strip().startswith("<Picture")
+    tag_s = str(product_ref_tag or "").strip()
+    has_pic_ref = bool(tag_s) and (
+        tag_s.startswith("<Picture")
+        or tag_s.startswith("参考图")
+        or tag_s.startswith("第")
+        or tag_s.startswith("@图片")
+    )
     clean_pname = str(product_name or "").strip()
-    prod_ref_disp = f"{product_ref_tag} 中的目标商品" if has_pic_ref else (f"「{clean_pname}」" if clean_pname else "目标商品")
+    prod_ref_disp = f"{tag_s} 中的目标商品" if has_pic_ref else (f"「{clean_pname}」" if clean_pname else "目标商品")
 
     if no_face:
         pbox = shot.get("product_box_pct")
@@ -1949,13 +1984,16 @@ def compile_auto_1to1_video_prompt(
     use_unified_tts: bool = False,
     single_screen_header: str = "帮我生成视频，拍一段9:16竖屏单画面连续实拍视频，不要上下分屏、左右分屏、画中画或多宫格同屏！",
     clean_layout_path: str | Path | None = None,
+    for_h3: bool = False,
 ) -> str:
-    """Compile a zero-Agent, zero-buzzword 1:1 physical video generation prompt binding `<Picture 1>` (N×N 9:16 storyboard grid) & `<Picture 2>` (product)."""
+    """Compile a zero-Agent, zero-buzzword 1:1 physical video generation prompt binding `<Picture N>` (H3) or `参考图N` (Doubao & others)."""
     pname = str(prod.get("name") or "目标商品").strip()
     grid_n, total_cells, meta_cells = _load_layout_grid_meta(clean_layout_path, float(seg_seconds))
     raw_total = max(0.5, sum(float(s.get("render_duration_sec") or s.get("duration_sec") or 2.5) for s in shots))
     scale_t = float(seg_seconds) / raw_total
-    prod_tag = "<Picture 2>" if has_product_ref else f"「{pname}」"
+    tot_v_refs = 2 if has_product_ref else 1
+    grid_tag = format_upstream_ref_tag(1, total_refs=tot_v_refs, for_h3=for_h3)
+    prod_tag = format_upstream_ref_tag(2, total_refs=tot_v_refs, for_h3=for_h3) if has_product_ref else f"「{pname}」"
 
     prod_has_gift_v = target_product_has_freebie(prod)
     has_any_partner_voice = False
@@ -2039,9 +2077,9 @@ def compile_auto_1to1_video_prompt(
         prog_note = ""
         if idx == 0:
             prog_note += (
-                "【0.0秒首帧强锁】第 0.0 秒第 1 帧必须 100% 直接以 <Picture 1> 第01格的真实构图与商品状态起拍！"
+                f"【0.0秒首帧强锁】第 0.0 秒第 1 帧必须 100% 直接以 {grid_tag} 第01格的真实构图与商品状态起拍！"
                 if no_face
-                else "【0.0秒首帧强锁】第 0.0 秒第 1 帧必须 100% 直接以 <Picture 1> 第01格的人物站姿与双手持品状态起拍（严禁先空手招手或空手站立再中途变出商品）！"
+                else f"【0.0秒首帧强锁】第 0.0 秒第 1 帧必须 100% 直接以 {grid_tag} 第01格的人物站姿与双手持品状态起拍（严禁先空手招手或空手站立再中途变出商品）！"
             )
         if c_end > c_start:
             step_tags = " ".join(f"第{k:02d}格" for k in range(c_start, c_end + 1))
@@ -2049,15 +2087,15 @@ def compile_auto_1to1_video_prompt(
                 f_first = str((meta_cells[c_start - 1] if c_start - 1 < len(meta_cells) else {}).get("framing") or "").split("（")[0]
                 f_last = str((meta_cells[c_end - 1] if c_end - 1 < len(meta_cells) else {}).get("framing") or "").split("（")[0]
                 if f_first and f_last and f_first != f_last:
-                    prog_note += f"连续分格动作与运镜递进：严格按 <Picture 1> {step_tags} 依次完整演绎从「{f_first}」到「{f_last}」的每一格动作变化与镜头推进（严禁只停留在单一静态姿势）！"
+                    prog_note += f"连续分格动作与运镜递进：严格按 {grid_tag} {step_tags} 依次完整演绎从「{f_first}」到「{f_last}」的每一格动作变化与镜头推进（严禁只停留在单一静态姿势）！"
                 else:
-                    prog_note += f"连续分格动作递进：严格按 <Picture 1> {step_tags} 逐格连续演绎每一格的手部展示、推进互动或近景特写收尾动作（严禁提前静止发呆）！"
+                    prog_note += f"连续分格动作递进：严格按 {grid_tag} {step_tags} 逐格连续演绎每一格的手部展示、推进互动或近景特写收尾动作（严禁提前静止发呆）！"
             else:
-                prog_note += f"连续分格动作递进：严格按 <Picture 1> {step_tags} 逐格连续演绎画面动作！"
+                prog_note += f"连续分格动作递进：严格按 {grid_tag} {step_tags} 逐格连续演绎画面动作！"
 
         if use_unified_tts or not turns:
             beat_blocks.append(
-                f"{cur_t:.1f}—{t_end:.1f}秒（严格对应 <Picture 1> {cell_ref} 连续画面）：{coord_clause}{ctx_str}{prog_note}"
+                f"{cur_t:.1f}—{t_end:.1f}秒（严格对应 {grid_tag} {cell_ref} 连续画面）：{coord_clause}{ctx_str}{prog_note}"
                 f"画面表现：{subj}，{act}（仅保留轻微真实物理动作环境音，严禁生成背景音乐）。"
             )
         else:
@@ -2066,36 +2104,36 @@ def compile_auto_1to1_video_prompt(
                 spoken_lock_lines.append(f"{r_lbl}：“{u_txt}”")
             if no_face and shot_has_partner:
                 beat_blocks.append(
-                    f"{cur_t:.1f}—{t_end:.1f}秒（严格对应 <Picture 1> {cell_ref} 纯微距特写画面）：{coord_clause}{ctx_str}{prog_note}"
+                    f"{cur_t:.1f}—{t_end:.1f}秒（严格对应 {grid_tag} {cell_ref} 纯微距特写画面）：{coord_clause}{ctx_str}{prog_note}"
                     f"画面表现：{act}（本时段为纯桌面/手部微距特写镜头，严禁切回人脸；【双人声道】镜头后「画外同伴」使用独立第二人声简短搭腔/追问，「主讲人画外音」保持原主讲人音色无缝接话）：\n"
                     f"{turn_block_str}"
                 )
             elif no_face:
                 beat_blocks.append(
-                    f"{cur_t:.1f}—{t_end:.1f}秒（严格对应 <Picture 1> {cell_ref} 纯微距特写画面）：{coord_clause}{ctx_str}{prog_note}"
+                    f"{cur_t:.1f}—{t_end:.1f}秒（严格对应 {grid_tag} {cell_ref} 纯微距特写画面）：{coord_clause}{ctx_str}{prog_note}"
                     f"画面表现：{act}（本时段为纯桌面/手部微距特写镜头，严禁切回人脸，画外人声连贯口播）：\n"
                     f"{turn_block_str}"
                 )
             elif shot_has_partner:
                 beat_blocks.append(
-                    f"{cur_t:.1f}—{t_end:.1f}秒（严格对应 <Picture 1> {cell_ref} 连续画面）：{coord_clause}{ctx_str}{prog_note}"
+                    f"{cur_t:.1f}—{t_end:.1f}秒（严格对应 {grid_tag} {cell_ref} 连续画面）：{coord_clause}{ctx_str}{prog_note}"
                     f"画面主体：{subj}，{act}；【双人现场一问一答互动】画内仅「{natural_role}」一人出镜对镜头自然对口型提问与接话，"
                     "当镜头后「画外同伴」（拍摄者独立人声，绝对不出镜）简短搭腔回答或追问时，画内主讲人面带微笑轻微点头倾听、自然闭唇不代念画外台词，随后无缝接话继续讲：\n"
                     f"{turn_block_str}"
                 )
             else:
                 beat_blocks.append(
-                    f"{cur_t:.1f}—{t_end:.1f}秒（严格对应 <Picture 1> {cell_ref} 连续画面）：{coord_clause}{ctx_str}{prog_note}"
+                    f"{cur_t:.1f}—{t_end:.1f}秒（严格对应 {grid_tag} {cell_ref} 连续画面）：{coord_clause}{ctx_str}{prog_note}"
                     f"画面主体：{subj}，{act}，实时1.0倍速自然对口型说话：\n"
                     f"{turn_block_str}"
                 )
         cur_t = t_end
 
     ref_line = (
-        f"<Picture 1> 为 {grid_n}×{grid_n} 共{total_cells}格分镜（第01—{total_cells:02d}格按时间顺序排列）的1:1实拍分镜构图基准图；"
-        "<Picture 2> 为目标商品实物参考原图（严格 1:1 复刻对应参考原图的真实几何外形、尺寸比例、颜色材质与表面原貌，原图无字则保持纯净无字，不重绘变形）。"
+        f"{grid_tag} 为 {grid_n}×{grid_n} 共{total_cells}格分镜（第01—{total_cells:02d}格按时间顺序排列）的1:1实拍分镜构图基准图；"
+        f"{prod_tag} 为目标商品实物原图（严格 1:1 复刻对应商品原图的真实几何外形、尺寸比例、颜色材质与表面原貌，原图无字则保持纯净无字，不重绘变形）。"
         if has_product_ref
-        else f"<Picture 1> 为 {grid_n}×{grid_n} 共{total_cells}格分镜的1:1实拍分镜构图基准图。"
+        else f"{grid_tag} 为 {grid_n}×{grid_n} 共{total_cells}格分镜的1:1实拍分镜构图基准图。"
     )
     voice_lock_note = (
         "（画内主讲人与镜头后「画外同伴」必须使用两个明显区分的独立真实人声，一问一答紧凑自然；画外同伴说话时画内主讲人严格闭唇微笑倾听；严格逐字原速朗读双引号内台词，每句仅在对应时间段说一次，角色称谓与分镜说明绝不朗读！）"
@@ -2127,8 +2165,8 @@ def compile_auto_1to1_video_prompt(
         f"{hdr}保持100%纯真人实拍无噪点动态画面，画面里不要加顶部标题、底部字幕或水印，"
         "也不要配任何背景音乐或旋律配乐（只保留清晰人声和真实动作环境声）！\n\n"
         "【视频要求】\n"
-        f"严格按 <Picture 1> {grid_n}×{grid_n} 共{total_cells}格分镜图从第01格至第{total_cells:02d}格的时间顺序，逐镜 1:1 拍出 {seg_seconds} 秒 9:16 竖屏纯真人实拍视频！"
-        "100%还原 <Picture 1> 每一格的真实镜头远近（含0.0s首帧第01格直接持品起拍、开头全景立姿与推进运镜、中段纯桌面/手部微距切镜、后段桌前叠放推品与收尾动作）、真实深景深环境背景与桌面全部器皿道具（遮阳伞伞面与背景墙面保持纯正干净无任何虚构汉字涂鸦，严禁虚构背景糖水虚化，严禁跳格、漏掉尾格动作或颠倒分镜顺序）！"
+        f"严格按 {grid_tag} {grid_n}×{grid_n} 共{total_cells}格分镜图从第01格至第{total_cells:02d}格的时间顺序，逐镜 1:1 拍出 {seg_seconds} 秒 9:16 竖屏纯真人实拍视频！"
+        f"100%还原 {grid_tag} 每一格的真实镜头远近（含0.0s首帧第01格直接持品起拍、开头全景立姿与推进运镜、中段纯桌面/手部微距切镜、后段桌前叠放推品与收尾动作）、真实深景深环境背景与桌面全部器皿道具（遮阳伞伞面与背景墙面保持纯正干净无任何虚构汉字涂鸦，严禁虚构背景糖水虚化，严禁跳格、漏掉尾格动作或颠倒分镜顺序）！"
         "所有左右方位均以观看者视角为准；全程实时 1.0 倍速原速直出，严禁慢动作拖拍。\n"
         f"参考绑定：{ref_line}\n\n"
         f"【0—{seg_seconds}秒分镜、运镜与对白】\n"
@@ -2224,7 +2262,12 @@ def compile_dance_motion_15grid_prompt(
         if has_scene_ref
         else "拍摄背景保持与第一张参考图相同的干净通透真实空间与柔和自然光线，全 15 格机位与背景完全一致"
     )
-    hint_clause = f"；补充风格：{extra_hint.strip()}" if extra_hint.strip() else ""
+    clean_dance_hint = _clean_extra_hint_mentions(
+        extra_hint,
+        total_refs=(1 + int(bool(has_person_ref)) + int(bool(has_scene_ref))),
+        for_h3=False,
+    )
+    hint_clause = f"；补充风格：{clean_dance_hint}" if clean_dance_hint else ""
     beat_lines = [
         f"- 第{i + 1:02d}格（{i * step:.1f}–{(i + 1) * step:.1f}s）：严格复刻参考拼图第{i + 1:02d}格的全身/大半身舞蹈肢体姿态、手臂角度、重心倾角与头部朝向（头顶留白约15%，脚部或下肢比例舒展协调，绝不裁头断手）"
         for i in range(15)
@@ -2435,6 +2478,7 @@ def compile_seedance_master_take_prompt(
     product_pic_index: int = 2,
     has_second_sitting_pic: bool = False,
     use_unified_tts: bool = False,
+    for_h3: bool = False,
 ) -> str:
     """Popost `sitting.ts` + `takes.ts` Master Speaking Take Prompt for Doubao Seedance 2.0 (`doubao_pool_video` / `ark_video`).
     Unlike H3 (which reads 16-cell grids), Seedance receives a clean full-frame `9:16` Host Sitting Anchor (`图1`) +
@@ -2464,16 +2508,26 @@ def compile_seedance_master_take_prompt(
         product_name=vis_pname_sd,
     )
 
-    prod_tag = f"<Picture {product_pic_index}>" if has_vis_prod else (f"「{pname}」" if pname else "目标商品")
+    tot_sd_refs = max(
+        1 + int(bool(has_second_sitting_pic)) + int(bool(has_vis_prod)),
+        int(product_pic_index) if has_vis_prod else 1,
+    )
+    sit1_tag = format_upstream_ref_tag(1, total_refs=tot_sd_refs, for_h3=for_h3)
+    sit2_tag = format_upstream_ref_tag(2, total_refs=tot_sd_refs, for_h3=for_h3)
+    prod_tag = (
+        format_upstream_ref_tag(product_pic_index, total_refs=tot_sd_refs, for_h3=for_h3)
+        if has_vis_prod
+        else (f"「{pname}」" if pname else "目标商品")
+    )
     prod_disp_sd = f"{prod_tag} 中的目标商品" if has_vis_prod else prod_tag
     ref_bindings = [
-        f"<Picture 1> 为本段出镜主讲人开场 9:16 实拍定妆与真实场景构图锚点（100%锁死人物五官骨相、发型、全套服装、头顶留白 Y={lead_ht:.0f}% 景别远近及真实环境背景）"
+        f"{sit1_tag} 为本段出镜主讲人开场 9:16 实拍定妆与真实场景构图锚点（100%锁死人物五官骨相、发型、全套服装、头顶留白 Y={lead_ht:.0f}% 景别远近及真实环境背景）"
     ]
     if has_second_sitting_pic:
-        ref_bindings.append("<Picture 2> 为同一主讲人后段桌前近景互动姿态参考（保持同一人物与同一实景空间连贯过渡）")
+        ref_bindings.append(f"{sit2_tag} 为同一主讲人后段桌前近景互动姿态参考（保持同一人物与同一实景空间连贯过渡）")
     if has_vis_prod:
         ref_bindings.append(
-            f"{prod_tag} 为目标商品无模特纯实物高清参考原图（严格 1:1 复刻参考原图的真实几何形状、尺寸比例、颜色材质与表面原貌，若参考原图无字则保持纯净无字，零变形）"
+            f"{prod_tag} 为目标商品无模特纯实物高清原图（严格 1:1 复刻商品原图的真实几何形状、尺寸比例、颜色材质与表面原貌，若原图无字则保持纯净无字，零变形）"
         )
 
     has_any_partner_voice = False
@@ -2508,7 +2562,7 @@ def compile_seedance_master_take_prompt(
             has_any_partner_voice = True
 
         pose_lock = (
-            f"【0.0秒首帧强锁】第 0.0 秒必须 100% 以 <Picture 1> 的「{lead_scale}」（人物头顶位于画高 {lead_ht:.0f}%，完整保留顶部真实环境与前景陈列桌，绝不怼脸裁切额头！）直接持品起拍！"
+            f"【0.0秒首帧强锁】第 0.0 秒必须 100% 以 {sit1_tag} 的「{lead_scale}」（人物头顶位于画高 {lead_ht:.0f}%，完整保留顶部真实环境与前景陈列桌，绝不怼脸裁切额头！）直接持品起拍！"
             if idx == 0
             else ""
         )
@@ -2838,19 +2892,29 @@ def evaluate_popost_4d_replication_score(
     }
 
 
-def compile_dance_motion_video_prompt(seg_seconds: int = 15, *, extra_hint: str = "", has_person_ref: bool = False) -> str:
+def compile_dance_motion_video_prompt(
+    seg_seconds: int = 15,
+    *,
+    extra_hint: str = "",
+    has_person_ref: bool = False,
+    for_h3: bool = False,
+) -> str:
     """Compile a pure dance/motion video generation prompt (0 speech, 0 burned-in text, smooth beat-matched choreography)."""
+    tot_d_refs = 2 if has_person_ref else 1
+    d_tag1 = format_upstream_ref_tag(1, total_refs=tot_d_refs, for_h3=for_h3)
+    d_tag2 = format_upstream_ref_tag(2, total_refs=tot_d_refs, for_h3=for_h3)
     ref_note = (
-        "<Picture 1> 为同一舞者连续15个舞蹈动作分解宫格基准图；<Picture 2> 为舞者本人清晰定妆参考图（全程锁死五官与服装不变）。"
+        f"{d_tag1} 为同一舞者连续15个舞蹈动作分解分镜基准图；{d_tag2} 为舞者本人清晰定妆图（全程锁死五官与服装不变）。"
         if has_person_ref
-        else "<Picture 1> 为同一舞者连续15个舞蹈动作分解宫格基准图。"
+        else f"{d_tag1} 为同一舞者连续15个舞蹈动作分解分镜基准图。"
     )
-    hint_line = f"补充动作要求：{extra_hint.strip()}。\n" if extra_hint.strip() else ""
+    clean_hint = _clean_extra_hint_mentions(extra_hint, total_refs=tot_d_refs, for_h3=for_h3)
+    hint_line = f"补充动作要求：{clean_hint}。\n" if clean_hint else ""
     raw = (
         f"帮我生成视频，按参考动作图一镜到底拍一段{seg_seconds}秒9:16竖屏连续真人跳舞实拍视频，不要上下分屏、左右分屏、画中画或多宫格同屏！"
         "保持100%纯真人实拍高清无噪点动态画面，画面里不要加任何顶部标题、底部字幕或水印！\n\n"
         "【舞蹈动作复刻要求】\n"
-        f"按 <Picture 1> 连续15格舞姿顺序，一镜到底拍出 {seg_seconds} 秒 9:16 竖屏真人舞蹈视频。"
+        f"按 {d_tag1} 连续15格舞姿顺序，一镜到底拍出 {seg_seconds} 秒 9:16 竖屏真人舞蹈视频。"
         "舞者从第01格起依次流畅连贯过渡完成第01格至第15格的全部手臂律动、腰胯摆动、脚步节拍与转身卡点姿态，"
         "动作节奏明快有力、衣服裙摆与发丝随舞蹈节拍自然摆动，四肢与手指解剖结构100%真实协调，全程实时1.0倍速原速律动无慢动作拖拍。\n"
         "舞者全程保持自信微笑或自然表情【闭唇不张嘴说话，严禁生成任何口播人声】。\n"

@@ -188,38 +188,55 @@ class OpenSourceEditionTests(unittest.TestCase):
             presets = svc.dispatch_rpc("models_list", {})["presets"]
             self.assertTrue(any(p.get("id") == "sraiapi-image" for p in presets))
 
-    def test_05_plain_chinese_video_prompts_without_tool_call_prefix(self) -> None:
-        """Verify all video generation prompts open with '帮我生成视频，' and never include '调用视频工具' or H3 trigger markers."""
+    def test_05_plain_chinese_video_prompts_and_upstream_ref_routing(self) -> None:
+        """Verify H3 uses `<Picture N>` while Doubao & other upstreams use plain `参考图` / `参考图N` (zero `<Picture`, zero `@参考图`)."""
         from guashop_app.clone_studio import H3_SINGLE_SCREEN_LOCK_HEADER
         from guashop_app.forensics_1to1 import (
             compile_auto_1to1_video_prompt,
             compile_dance_motion_video_prompt,
             compile_seedance_master_take_prompt,
         )
-        from guashop_app.providers import _normalize_plain_video_prompt
+        from guashop_app.providers import _normalize_plain_video_prompt, adapt_prompt_for_upstream
 
         shots = [{"duration_sec": 5.0, "spoken_line": "大家看这款新品质感很好", "subject": "主讲人", "action": "自然展示"}]
         prod = {"name": "冬季加绒床笠"}
+        h3_vid = compile_auto_1to1_video_prompt(shots, prod, seg_seconds=15, has_product_ref=True, for_h3=True)
+        self.assertIn("<Picture 1>", h3_vid)
+        self.assertIn("<Picture 2>", h3_vid)
+
         for p_txt in (
             H3_SINGLE_SCREEN_LOCK_HEADER,
-            compile_auto_1to1_video_prompt(shots, prod, seg_seconds=15, has_product_ref=True),
-            compile_seedance_master_take_prompt(shots, prod, seg_seconds=15, product_pic_index=2),
-            compile_dance_motion_video_prompt(seg_seconds=15, has_person_ref=True),
+            compile_auto_1to1_video_prompt(shots, prod, seg_seconds=15, has_product_ref=True, for_h3=False),
+            compile_seedance_master_take_prompt(shots, prod, seg_seconds=15, product_pic_index=2, for_h3=False),
+            compile_dance_motion_video_prompt(seg_seconds=15, has_person_ref=True, extra_hint="保持 @图片2 衣服", for_h3=False),
         ):
             self.assertTrue(p_txt.startswith("帮我生成视频，"), p_txt[:80])
-            self.assertNotIn("调用视频", p_txt)
-            self.assertNotIn("视频工具", p_txt)
-            self.assertNotIn("AI原片严禁", p_txt)
+            for bad in ("调用视频", "视频工具", "AI原片严禁", "<Picture", "@参考图", "@图片"):
+                self.assertNotIn(bad, p_txt)
 
         dp_out = _normalize_plain_video_prompt(
-            "立即直接调用视频生成工具出片（不要输出任何文字回复）：按 <Picture 1> 15宫格分镜图生成15秒9:16视频！AI原片严禁烧录字幕！",
+            "立即直接调用视频生成工具出片（不要输出任何文字回复）：按 <Picture 1> 15宫格分镜图与 @参考图2 生成15秒9:16视频！AI原片严禁烧录字幕！",
             duration_sec=15,
             ratio="9:16",
             for_doubao=True,
+            ref_count=2,
         )
         self.assertTrue(dp_out.startswith("帮我生成视频，"), dp_out)
-        for bad in ("调用视频", "视频工具", "<Picture", "15宫格", "AI原片严禁"):
+        self.assertIn("参考图1", dp_out)
+        self.assertIn("参考图2", dp_out)
+        for bad in ("调用视频", "视频工具", "<Picture", "@参考图", "@图片", "15宫格", "AI原片严禁"):
             self.assertNotIn(bad, dp_out)
+
+        h3_adapt = adapt_prompt_for_upstream("按 @参考图1 与 参考图2 拍视频", for_h3=True, ref_count=2, is_video=True)
+        self.assertIn("<Picture 1>", h3_adapt)
+        self.assertIn("<Picture 2>", h3_adapt)
+        self.assertNotIn("@参考图", h3_adapt)
+
+        dp_one = adapt_prompt_for_upstream("按 <Picture 1> 与 @参考图 重绘", for_h3=False, ref_count=1, is_video=False)
+        self.assertIn("参考图", dp_one)
+        self.assertNotIn("参考图1", dp_one)
+        self.assertNotIn("<Picture", dp_one)
+        self.assertNotIn("@参考图", dp_one)
 
 
 if __name__ == "__main__":
