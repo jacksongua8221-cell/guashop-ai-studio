@@ -461,6 +461,8 @@ def default_workspace_settings() -> dict[str, Any]:
         "timeline_cuts": [],  # list of [start_sec, end_sec] trimmed out
         "narration_text": "",
         "narration_batch_items": [],
+        "last_clone_v2_run_id": "",
+        "resume_stage2_run_id": "",
     }
 
 

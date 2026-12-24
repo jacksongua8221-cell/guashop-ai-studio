@@ -76,6 +76,7 @@ MODEL_PRESETS: list[dict[str, Any]] = [
     {"id": "compatible", "name": "通用 OpenAI 兼容多模态/文字", "kind": "text", "protocol": "chat", "base": "https://api.openai.com/v1", "model": "gpt-4o-mini", "vision": True},
     {"id": "manus-text", "name": "Manus · 文字任务", "kind": "text", "protocol": "manus", "base": "https://api.manus.ai/v2", "model": "lite", "vision": False},
     {"id": "seedream", "name": "豆包 Seedream · 商品图生成", "kind": "image", "protocol": "ark_image", "base": "https://ark.cn-beijing.volces.com/api/v3", "model": "doubao-seedream-5-0-flash-260915"},
+    {"id": "sraiapi-image", "name": "SRAPI · 多图参考生图 (Gemini / GPT)", "kind": "image", "protocol": "gemini", "base": "https://sraiapi.com/v1beta", "model": "gemini-2.5-flash-image"},
     {"id": "gemini-image", "name": "Gemini · 多图参考生图", "kind": "image", "protocol": "gemini", "base": "https://generativelanguage.googleapis.com/v1beta", "model": "gemini-3.1-flash-image"},
     {"id": "gpt-image", "name": "GPT-Image · 云端生图", "kind": "image", "protocol": "images", "base": "https://api.openai.com/v1", "model": "gpt-image-1"},
     {"id": "manus", "name": "Manus · 图片任务", "kind": "image", "protocol": "manus", "base": "https://api.manus.ai/v2", "model": "lite"},
@@ -156,6 +157,7 @@ _HTTP_DIRECT_SESSION: requests.Session | None = None
 
 _DOMESTIC_DIRECT_HOST_KEYWORDS: tuple[str, ...] = (
     "008.chat",
+    "sraiapi.com",
     "deepseek.com",
     "volces.com",
     "aliyuncs.com",
@@ -210,31 +212,47 @@ def _is_domestic_direct_host(host_low: str) -> bool:
     return any(k in host_low for k in _DOMESTIC_DIRECT_HOST_KEYWORDS)
 
 
-def _encode_image_ref_data_uri(rf_p: Path, *, max_edge: int = 1920, quality: int = 92) -> str:
-    """Encode a reference image to a compact high-quality JPEG data URI (`<=1920px`, `quality=92`)
-    when PNG or >780 KB, shrinking 5 MB PNG grids to ~400 KB so cloud task creation never resets sockets."""
+def _prepare_compact_ref_bytes(rf_p: Path, *, max_edge: int = 1536, quality: int = 88) -> tuple[bytes, str, str]:
+    """Compress oversized or opaque PNG reference images in memory to fast high-clarity JPEG (`<=1536px`, `quality=88`),
+    preventing multi-MB Base64/multipart gateway timeouts (`HTTP 413/502/524` & `REFERENCE_IMAGES_TOO_LARGE`)."""
     raw_b = rf_p.read_bytes()
+    sfx = rf_p.suffix.lower()
     mime_t = mimetypes.guess_type(rf_p.name)[0] or "image/png"
-    if len(raw_b) > 780_000 or rf_p.suffix.lower() not in {".jpg", ".jpeg"}:
-        try:
-            import io
-            from PIL import Image as _PILImage, ImageOps as _PILOps
+    ext_t = sfx if sfx in {".jpg", ".jpeg", ".png", ".webp"} else ".png"
+    try:
+        import io
+        from PIL import Image as _PILImage, ImageOps as _PILOps
 
-            with _PILImage.open(rf_p) as im_r:
-                im_rgb = _PILOps.exif_transpose(im_r).convert("RGB")
-                mw, mh = im_rgb.size
-                if max_edge > 0 and max(mw, mh) > max_edge:
-                    sc_r = float(max_edge) / float(max(mw, mh))
-                    im_rgb = im_rgb.resize(
-                        (max(64, int(round(mw * sc_r))), max(64, int(round(mh * sc_r)))),
-                        _PILImage.Resampling.LANCZOS,
-                    )
-                buf = io.BytesIO()
-                im_rgb.save(buf, format="JPEG", quality=quality)
-                raw_b = buf.getvalue()
-                mime_t = "image/jpeg"
-        except Exception:
-            pass
+        with _PILImage.open(rf_p) as im_r:
+            im_tr = _PILOps.exif_transpose(im_r)
+            mw, mh = im_tr.size
+            has_alpha = ("A" in im_tr.getbands()) and (im_tr.getextrema()[im_tr.getbands().index("A")][0] < 250)
+            need_resize = max_edge > 0 and max(mw, mh) > max_edge
+            if (not need_resize) and len(raw_b) <= 380_000 and (sfx in {".jpg", ".jpeg"} or has_alpha):
+                return raw_b, mime_t, ext_t
+            if need_resize:
+                sc_r = float(max_edge) / float(max(mw, mh))
+                im_tr = im_tr.resize(
+                    (max(64, int(round(mw * sc_r))), max(64, int(round(mh * sc_r)))),
+                    _PILImage.Resampling.LANCZOS,
+                )
+            buf = io.BytesIO()
+            if has_alpha:
+                bg = _PILImage.new("RGB", im_tr.size, (255, 255, 255))
+                rgba = im_tr.convert("RGBA")
+                bg.paste(rgba, mask=rgba.split()[3])
+                im_rgb = bg
+            else:
+                im_rgb = im_tr.convert("RGB")
+            im_rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+            return buf.getvalue(), "image/jpeg", ".jpg"
+    except Exception:
+        return raw_b, mime_t, ext_t
+
+
+def _encode_image_ref_data_uri(rf_p: Path, *, max_edge: int = 1536, quality: int = 88) -> str:
+    """Encode a reference image to a compact high-quality JPEG data URI (`<=1536px`, `quality=88`)."""
+    raw_b, mime_t, _ = _prepare_compact_ref_bytes(rf_p, max_edge=max_edge, quality=quality)
     return f"data:{mime_t};base64,{base64.b64encode(raw_b).decode('ascii')}"
 
 
@@ -399,8 +417,34 @@ def _is_same_host(url_a: str, url_b: str) -> bool:
     return bool(ha and ha == hb)
 
 
+def _sanitize_api_key(raw_key: str) -> str:
+    """Clean invisible zero-width chars, accidental quotes, or duplicate `Bearer ` prefixes, and reject non-ASCII keys
+    with a clear Chinese error instead of raw `latin-1 codec can't encode characters` crashes."""
+    val = str(raw_key or "").strip()
+    val = re.sub(r"[\u200b-\u200f\ufeff\u3000]+", "", val).strip().strip("\"'“”‘’")
+    val = re.sub(r"^bearer\s+", "", val, flags=re.IGNORECASE).strip()
+    if not val:
+        return ""
+    if any(ord(ch) < 33 or ord(ch) > 126 for ch in val):
+        raise ValueError("API Key 包含非法中文、空格或全角字符，请在「模型」配置中重新粘贴纯英文数字密钥")
+    return val
+
+
 def normalize_base_url(raw_url: str) -> str:
-    val = normalize_wenew_base(str(raw_url or "").strip().rstrip("/"))
+    cleaned = re.sub(r"[\u200b-\u200f\ufeff\u3000]+", "", str(raw_url or "")).strip()
+    cleaned = re.sub(r"^(https?)：//", r"\1://", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.rstrip("/")
+    for accidental_tail in (
+        "/chat/completions",
+        "/images/generations",
+        "/images/edits",
+        "/images/batches",
+        "/responses",
+    ):
+        if cleaned.lower().endswith(accidental_tail):
+            cleaned = cleaned[: -len(accidental_tail)].rstrip("/")
+            break
+    val = normalize_wenew_base(cleaned)
     if not val or re.search(r"[\x00-\x20\\]", val):
         raise ValueError("接口 Base URL 格式无效")
     u = urlsplit(val)
@@ -409,6 +453,149 @@ def normalize_base_url(raw_url: str) -> str:
     if u.scheme != "https" and not (u.scheme == "http" and u.hostname in {"127.0.0.1", "localhost", "::1"}):
         raise ValueError("云端模型接口必须使用 HTTPS（本机测试地址允许 HTTP）")
     return val
+
+
+def _openai_v1_base(base: str) -> str:
+    """Resolve OpenAI-compatible `/v1` base when user enters a bare root domain such as `https://sraiapi.com/`."""
+    b = str(base or "").strip().rstrip("/")
+    if not b:
+        return b
+    u = urlsplit(b)
+    host_l = (u.hostname or "").lower()
+    path_c = u.path.rstrip("/")
+    if path_c == "":
+        if "deepseek.com" in host_l:
+            return b
+        return f"{b}/v1"
+    if path_c.lower().endswith("/v1beta"):
+        return f"{b[: -len('/v1beta')].rstrip('/')}/v1"
+    return b
+
+
+def _gemini_v1beta_base(base: str) -> str:
+    """Resolve Gemini `:generateContent` `/v1beta` base when user enters `https://sraiapi.com` or `https://sraiapi.com/v1`."""
+    b = str(base or "").strip().rstrip("/")
+    if not b:
+        return b
+    u = urlsplit(b)
+    path_c = u.path.rstrip("/")
+    if path_c in {"", "/v1"}:
+        return f"{u.scheme}://{u.netloc}/v1beta"
+    return b
+
+
+def _extract_image_from_any_json(rj: Any) -> tuple[bytes | None, str]:
+    """Universal image extractor across Gemini (`candidates[].content.parts[].inlineData`), OpenAI Images (`data[].b64_json`/`url`),
+    OpenAI Chat Multimodal (`choices[].message.content` markdown/data-URI/`images[]`), and OpenAI Responses (`output[].result`)."""
+    if not isinstance(rj, dict):
+        return None, ""
+
+    cands = rj.get("candidates")
+    if isinstance(cands, list) and cands:
+        parts = ((cands[0] if isinstance(cands[0], dict) else {}).get("content") or {}).get("parts") or []
+        for cp in parts:
+            if not isinstance(cp, dict):
+                continue
+            inline = cp.get("inlineData") or cp.get("inline_data") or {}
+            if isinstance(inline, dict) and inline.get("data"):
+                raw_d = re.sub(r"\s+", "", str(inline["data"]))
+                return base64.b64decode(raw_d), ""
+            f_data = cp.get("fileData") or cp.get("file_data") or {}
+            if isinstance(f_data, dict) and str(f_data.get("fileUri") or f_data.get("file_uri") or "").startswith("http"):
+                return None, str(f_data.get("fileUri") or f_data.get("file_uri"))
+
+    data_arr = rj.get("data")
+    if isinstance(data_arr, list) and data_arr:
+        first = data_arr[0] if isinstance(data_arr[0], dict) else {}
+        b64_s = first.get("b64_json") or first.get("b64") or first.get("base64")
+        if isinstance(b64_s, str) and len(b64_s) > 64:
+            if b64_s.startswith("data:image/") and "," in b64_s:
+                b64_s = b64_s.split(",", 1)[1]
+            return base64.b64decode(re.sub(r"\s+", "", b64_s)), ""
+        u_cand = first.get("download_url") or first.get("url") or first.get("image_url")
+        if isinstance(u_cand, dict):
+            u_cand = u_cand.get("url")
+        if isinstance(u_cand, str) and u_cand.strip():
+            u_s = u_cand.strip()
+            if u_s.startswith("data:image/") and "," in u_s:
+                return base64.b64decode(re.sub(r"\s+", "", u_s.split(",", 1)[1])), ""
+            if u_s.startswith(("http://", "https://")):
+                return None, u_s
+
+    out_arr = rj.get("output")
+    if isinstance(out_arr, list):
+        for out_it in out_arr:
+            if not isinstance(out_it, dict):
+                continue
+            res_b64 = out_it.get("result")
+            if isinstance(res_b64, str) and len(res_b64) > 128:
+                if res_b64.startswith("data:image/") and "," in res_b64:
+                    res_b64 = res_b64.split(",", 1)[1]
+                try:
+                    return base64.b64decode(re.sub(r"\s+", "", res_b64)), ""
+                except Exception:
+                    pass
+
+    choices = rj.get("choices")
+    if isinstance(choices, list) and choices:
+        msg = (choices[0] if isinstance(choices[0], dict) else {}).get("message") or {}
+        if isinstance(msg, dict):
+            msg_imgs = msg.get("images")
+            if isinstance(msg_imgs, list) and msg_imgs:
+                im0 = msg_imgs[0]
+                if isinstance(im0, str):
+                    if im0.startswith("data:image/") and "," in im0:
+                        return base64.b64decode(re.sub(r"\s+", "", im0.split(",", 1)[1])), ""
+                    if im0.startswith(("http://", "https://")):
+                        return None, im0
+                elif isinstance(im0, dict):
+                    iu = (im0.get("image_url") or {}).get("url") if isinstance(im0.get("image_url"), dict) else (im0.get("url") or im0.get("b64_json") or "")
+                    if isinstance(iu, str) and iu.startswith("data:image/") and "," in iu:
+                        return base64.b64decode(re.sub(r"\s+", "", iu.split(",", 1)[1])), ""
+                    if isinstance(iu, str) and iu.startswith(("http://", "https://")):
+                        return None, iu
+                    if isinstance(im0.get("b64_json"), str) and len(im0["b64_json"]) > 64:
+                        return base64.b64decode(re.sub(r"\s+", "", im0["b64_json"])), ""
+
+            content = msg.get("content")
+            text_blobs: list[str] = []
+            if isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    inl = part.get("inlineData") or part.get("inline_data") or {}
+                    if isinstance(inl, dict) and inl.get("data"):
+                        return base64.b64decode(re.sub(r"\s+", "", str(inl["data"]))), ""
+                    iu_obj = part.get("image_url")
+                    iu_str = iu_obj.get("url") if isinstance(iu_obj, dict) else (iu_obj if isinstance(iu_obj, str) else "")
+                    if isinstance(iu_str, str) and iu_str:
+                        if iu_str.startswith("data:image/") and "," in iu_str:
+                            return base64.b64decode(re.sub(r"\s+", "", iu_str.split(",", 1)[1])), ""
+                        if iu_str.startswith(("http://", "https://")):
+                            return None, iu_str
+                    if isinstance(part.get("b64_json"), str) and len(part["b64_json"]) > 64:
+                        return base64.b64decode(re.sub(r"\s+", "", part["b64_json"])), ""
+                    if isinstance(part.get("text"), str):
+                        text_blobs.append(part["text"])
+            elif isinstance(content, str):
+                text_blobs.append(content)
+
+            joined_txt = "\n".join(text_blobs)
+            if joined_txt:
+                m_b64 = re.search(r"data:image/[a-zA-Z0-9.+-]+;base64,([A-Za-z0-9+/=\r\n]+)", joined_txt)
+                if m_b64:
+                    return base64.b64decode(re.sub(r"\s+", "", m_b64.group(1))), ""
+                m_md = re.search(r"!\[[^\]]*\]\((https?://[^\s)]+)\)", joined_txt)
+                if m_md:
+                    return None, m_md.group(1).strip()
+                m_url = re.search(r"(https?://[^\s\"'<>)\]]+\.(?:png|jpg|jpeg|webp)(?:\?[^\s\"'<>)\]]*)?)", joined_txt, flags=re.IGNORECASE)
+                if m_url:
+                    return None, m_url.group(1).strip()
+                m_any_u = re.search(r"!\[[^\]]*\]\(([^\s)]+)\)", joined_txt)
+                if m_any_u and m_any_u.group(1).startswith(("http://", "https://")):
+                    return None, m_any_u.group(1).strip()
+
+    return None, ""
 
 
 def normalize_doubao_pool_gateway(raw_url: str = "") -> str:
@@ -648,10 +835,28 @@ class ModelHub:
             st_s = str(it.get("status") or "available").lower()
             if st_s in {"abnormal", "disabled", "paused", "banned", "error", "expired"} or bool(it.get("quota_limited")):
                 continue
-            aid = str(it.get("id") or it.get("account_id") or it.get("uid") or it.get("name") or "").strip()
+            raw_cands = [it.get("id"), it.get("account_id"), it.get("uid"), it.get("name")]
+            aid = ""
+            for rc in raw_cands:
+                s_rc = str(rc or "").strip()
+                if s_rc:
+                    aid = s_rc
+                    break
             if aid and aid not in bad_set and aid not in acct_ids:
                 acct_ids.append(aid)
         return avail, acct_ids
+
+    @staticmethod
+    def _safe_ascii_header_val(raw: str) -> str:
+        """Return `raw` only if it encodes cleanly as latin-1/ASCII (preventing http.client UnicodeEncodeError on Chinese account labels)."""
+        s = str(raw or "").strip()
+        if not s:
+            return ""
+        try:
+            s.encode("latin-1")
+            return s
+        except UnicodeEncodeError:
+            return ""
 
     def record_doubao_account_failure(self, account_id: str, reason: str, *, cooldown_sec: float = 180.0) -> None:
         aid = str(account_id or "").strip()
@@ -709,7 +914,7 @@ class ModelHub:
                 "engine_name": f"豆包账号池 ({avail}号可用)",
             }
         return {
-            "workers": min(n_jobs, 3),
+            "workers": min(n_jobs, 4),
             "available_accounts": 1,
             "is_doubao_pool": False,
             "engine_name": str(eng.get("profile_name") or "云端生图"),
@@ -1125,9 +1330,10 @@ class ModelHub:
         base_low = raw_base.lower()
 
         raw_proto = str(profile.get("protocol") or (preset["protocol"] if preset else "")).strip()
+        model_low = str(profile.get("model") or "").strip().lower()
         if not raw_proto:
             if kind == "video":
-                if "008.chat" in base_low or "doubao-seedance" in str(profile.get("model") or "").lower() and "/v1" in base_low:
+                if "008.chat" in base_low or "doubao-seedance" in model_low and "/v1" in base_low:
                     raw_proto = "doubao_pool_video"
                 elif "volces.com" in base_low:
                     raw_proto = "ark_video"
@@ -1138,7 +1344,7 @@ class ModelHub:
             elif kind == "image":
                 if "volces.com" in base_low or "008.chat" in base_low:
                     raw_proto = "ark_image"
-                elif "googleapis.com" in base_low:
+                elif "googleapis.com" in base_low or "/v1beta" in base_low or any(k in model_low for k in ("gemini", "imagen")):
                     raw_proto = "gemini"
                 elif "manus.ai" in base_low:
                     raw_proto = "manus"
@@ -1149,12 +1355,14 @@ class ModelHub:
             elif kind == "motion":
                 raw_proto = "video_motion"
             else:
-                if "googleapis.com" in base_low:
+                if "googleapis.com" in base_low or "/v1beta" in base_low:
                     raw_proto = "gemini"
                 elif "manus.ai" in base_low:
                     raw_proto = "manus"
                 else:
                     raw_proto = "chat"
+        elif kind == "image" and raw_proto == "images" and ("googleapis.com" in base_low or "/v1beta" in base_low or model_low.startswith(("gemini-", "imagen-"))):
+            raw_proto = "gemini"
         protocol = raw_proto
         if protocol not in PROTOCOL_KINDS or kind not in PROTOCOL_KINDS[protocol]:
             raise ValueError(f"模型类型 ({kind}) 与协议 ({protocol}) 不匹配")
@@ -1169,8 +1377,9 @@ class ModelHub:
             if hit_preset:
                 model = hit_preset["model"]
 
-        clean_key = str(api_key or "").strip()
-        is_masked = bool(_MASKED_SECRET_RE.fullmatch(clean_key))
+        raw_clean_key = str(api_key or "").strip()
+        is_masked = bool(_MASKED_SECRET_RE.fullmatch(raw_clean_key))
+        clean_key = raw_clean_key if is_masked else _sanitize_api_key(raw_clean_key)
 
         with self.store.lock:
             lib = self._raw_library()
@@ -1220,6 +1429,74 @@ class ModelHub:
             self.store.write("model-library", lib)
             self.store.secret(f"model:{pid}", "")
         return {"ok": True, "deleted_id": pid, "removed": len(lib["profiles"]) < before}
+
+    def test_model_profile(self, profile_id: str) -> dict[str, Any]:
+        """Fast online connectivity & image/text probe for a saved model profile (verifying real API auth & output)."""
+        pid = str(profile_id or "").strip()
+        if not pid:
+            raise ValueError("请先保存并选择要测试的模型配置")
+        lib = self._raw_library()
+        prof = next((x for x in lib["profiles"] if isinstance(x, dict) and x.get("id") == pid), None)
+        if not prof:
+            raise ValueError(f"未找到模型配置：{pid}")
+        kind = str(prof.get("kind") or "text").strip()
+        t0 = time.monotonic()
+        if kind == "image":
+            import tempfile
+            from PIL import Image as _PILImage
+
+            with tempfile.TemporaryDirectory(prefix="guashop_imgtest_") as td:
+                td_p = Path(td)
+                ref_jpg = td_p / "ref_probe.jpg"
+                out_png = td_p / "out_probe.png"
+                _PILImage.new("RGB", (360, 640), (245, 240, 232)).save(str(ref_jpg), format="JPEG", quality=85)
+                self.generate_image_cloud(
+                    "根据参考图生成一张干净极简米白色商品陈列桌面实拍图，无文字无水印",
+                    out_png,
+                    refs=[str(ref_jpg)],
+                    profile_id=pid,
+                    size="1024x1536",
+                )
+                if not out_png.is_file() or out_png.stat().st_size < 256:
+                    raise RuntimeError("生图接口连通但未输出有效图片文件")
+                kb = round(out_png.stat().st_size / 1024.0, 1)
+                sec = round(time.monotonic() - t0, 1)
+                return {
+                    "ok": True,
+                    "profile_id": pid,
+                    "kind": kind,
+                    "elapsed_sec": sec,
+                    "message": f"生图实测通过（带参考图生成成功 · {kb} KB · 耗时 {sec}s）",
+                }
+        if kind == "text":
+            reply = self.chat_complete("请仅回复两个字：连通", profile_id=pid, temperature=0.0)
+            sec = round(time.monotonic() - t0, 1)
+            return {
+                "ok": True,
+                "profile_id": pid,
+                "kind": kind,
+                "elapsed_sec": sec,
+                "message": f"语言模型连通正常（回复：{str(reply)[:24]} · 耗时 {sec}s）",
+            }
+        if kind == "video" and is_wenew_base(str(prof.get("base") or "")):
+            return self.check_wenew_balance(pid)
+        _p, key_v = self._resolve_profile(kind, pid)
+        _sanitize_api_key(key_v)
+        v1_b = _openai_v1_base(str(prof.get("base") or ""))
+        r_m = _send_http("GET", f"{v1_b}/models", headers={"Authorization": f"Bearer {_sanitize_api_key(key_v)}"}, timeout=(6.0, 15.0))
+        try:
+            sec = round(time.monotonic() - t0, 1)
+            if r_m.status_code == 401:
+                raise ValueError("接口返回 HTTP 401，API Key 无效或已过期")
+            return {
+                "ok": True,
+                "profile_id": pid,
+                "kind": kind,
+                "elapsed_sec": sec,
+                "message": f"接口鉴权校验通过（HTTP {r_m.status_code} · 耗时 {sec}s）",
+            }
+        finally:
+            r_m.close()
 
     def sync_keys_from_peer_guagua(self) -> dict[str, Any]:
         """Read-only import of non-duplicate `deepseek`, `wenew-h3`, `metaso-h3`, `manus`, `gemini`
@@ -1589,12 +1866,13 @@ class ModelHub:
         protocol = prof["protocol"]
         base = str(prof["base"]).rstrip("/")
         model = str(prof.get("model") or "").strip()
+        key = _sanitize_api_key(key)
 
         if protocol == "gemini":
             parts: list[dict[str, Any]] = []
             for im_p in imgs[:6]:
-                mime = mimetypes.guess_type(im_p.name)[0] or "image/png"
-                b64 = base64.b64encode(im_p.read_bytes()).decode("ascii")
+                im_b, mime, _ = _prepare_compact_ref_bytes(im_p, max_edge=1536, quality=88)
+                b64 = base64.b64encode(im_b).decode("ascii")
                 parts.append({"inlineData": {"mimeType": mime, "data": b64}})
             parts.append({"text": clean_prompt})
             body: dict[str, Any] = {
@@ -1603,8 +1881,11 @@ class ModelHub:
             }
             if system.strip():
                 body["systemInstruction"] = {"parts": [{"text": system.strip()}]}
-            headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
-            route = f"{base}/models/{quote(model or 'gemini-2.5-flash-lite', safe='-._')}:generateContent"
+            headers: dict[str, str] = {"x-goog-api-key": key, "Content-Type": "application/json"}
+            if "googleapis.com" not in base.lower():
+                headers["Authorization"] = f"Bearer {key}"
+            gem_base = _gemini_v1beta_base(base)
+            route = f"{gem_base}/models/{quote(model or 'gemini-2.5-flash-lite', safe='-._')}:generateContent"
             resp = _send_http("POST", route, headers=headers, json=body, timeout=(10.0, 90.0))
             if resp.status_code in (400, 422) and "generationConfig" in body:
                 resp.close()
@@ -1691,13 +1972,14 @@ class ModelHub:
             elif "aliyuncs.com" in host or "dashscope" in host:
                 body["enable_thinking"] = False
 
+            chat_base = _openai_v1_base(base)
             headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-            resp = _send_http("POST", f"{base}/chat/completions", headers=headers, json=body, timeout=(10.0, 90.0))
+            resp = _send_http("POST", f"{chat_base}/chat/completions", headers=headers, json=body, timeout=(10.0, 90.0))
             if resp.status_code in (400, 404, 422) and ("thinking" in body or "enable_thinking" in body):
                 resp.close()
                 body.pop("thinking", None)
                 body.pop("enable_thinking", None)
-                resp = _send_http("POST", f"{base}/chat/completions", headers=headers, json=body, timeout=(10.0, 90.0))
+                resp = _send_http("POST", f"{chat_base}/chat/completions", headers=headers, json=body, timeout=(10.0, 90.0))
             if resp.status_code in (400, 422) and can_send_images:
                 # If selected endpoint rejects `image_url`, retry on another configured vision model if available
                 resp.close()
@@ -1728,7 +2010,7 @@ class ModelHub:
                 body["messages"] = fallback_msgs
                 if "deepseek.com" in host:
                     body["model"] = "deepseek-chat"
-                resp = _send_http("POST", f"{base}/chat/completions", headers=headers, json=body, timeout=(10.0, 90.0))
+                resp = _send_http("POST", f"{chat_base}/chat/completions", headers=headers, json=body, timeout=(10.0, 90.0))
             try:
                 resp.raise_for_status()
                 data = resp.json()
@@ -1840,209 +2122,474 @@ class ModelHub:
         if not clean_prompt:
             raise ValueError("云端生图提示词不能为空")
         prof, key = self._resolve_profile("image", profile_id)
+        key = _sanitize_api_key(key)
         protocol = prof["protocol"]
         base = str(prof["base"]).rstrip("/")
+        base_low = base.lower()
         model = str(prof.get("model") or "").strip()
+        model_low = model.lower()
+        is_dp_pool = is_doubao_pool_profile(prof)
         out_p = Path(out_path).resolve()
         out_p.parent.mkdir(parents=True, exist_ok=True)
         part_p = out_p.with_suffix(out_p.suffix + ".part")
-        ref_files = [Path(r) for r in (refs or []) if r and Path(r).is_file()]
+        raw_ref_files = [Path(r) for r in (refs or []) if r and Path(r).is_file()]
+        # Sub2API (`sraiapi.com`) / Gemini Flash-Image strictly limits `flash-image` to <= 3 reference images
+        max_refs_cap = 3 if ("flash-image" in model_low and not is_dp_pool) else (6 if protocol == "gemini" else 5)
+        ref_files = raw_ref_files[:max_refs_cap]
+        packed_refs: list[tuple[Path, bytes, str, str, str, str]] = []
+        for rf in ref_files:
+            r_bytes, r_mime, r_ext = _prepare_compact_ref_bytes(rf, max_edge=1536, quality=88)
+            r_b64 = base64.b64encode(r_bytes).decode("ascii")
+            packed_refs.append((rf, r_bytes, r_mime, r_ext, r_b64, f"data:{r_mime};base64,{r_b64}"))
+        b64_refs = [item[5] for item in packed_refs]
 
         img_bytes: bytes | None = None
         img_url: str = ""
 
-        if protocol == "gemini":
-            parts: list[dict[str, Any]] = []
-            for rf in ref_files[:6]:
-                mime = mimetypes.guess_type(rf.name)[0] or "image/png"
-                parts.append({"inlineData": {"mimeType": mime, "data": base64.b64encode(rf.read_bytes()).decode("ascii")}})
-            parts.append({"text": clean_prompt})
-            body: dict[str, Any] = {
-                "contents": [{"parts": parts}],
+        def _try_gemini_native() -> tuple[bytes | None, str, int, str]:
+            parts_g: list[dict[str, Any]] = []
+            for _rf, _rb, r_mime, _rext, r_b64, _ruri in packed_refs:
+                parts_g.append({"inlineData": {"mimeType": r_mime, "data": r_b64}})
+            parts_g.append({"text": clean_prompt})
+            body_g: dict[str, Any] = {
+                "contents": [{"role": "user", "parts": parts_g}],
                 "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
             }
-            if resolution:
-                body["generationConfig"]["imageConfig"] = {"imageSize": resolution}
-            resp = _send_http(
-                "POST",
-                f"{base}/models/{quote(model, safe='-._')}:generateContent",
-                headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-                json=body,
-                timeout=(15.0, 150.0),
-            )
-            try:
-                resp.raise_for_status()
-                res_json = resp.json()
-            finally:
-                resp.close()
-            cand_parts = ((res_json.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-            for cp in cand_parts:
-                inline = cp.get("inlineData") or cp.get("inline_data") or {}
-                if inline.get("data"):
-                    img_bytes = base64.b64decode(inline["data"])
-                    break
-
-        elif protocol in {"ark_image", "images"}:
-            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-            is_dp_pool = is_doubao_pool_profile(prof)
-            eff_im_mod = model
-            if is_dp_pool:
-                if eff_im_mod in {"", "doubao-seedream-5-0-flash-260915"}:
-                    eff_im_mod = "doubao-seedream-5.0-flash"
-                elif eff_im_mod == "doubao-seedream-5-0-pro-260915":
-                    eff_im_mod = "doubao-seedream-5.0-pro"
-            req_size = resolution or size or ("1080x1920" if is_dp_pool else "1024x1536")
-            if is_dp_pool and req_size == "1024x1536":
-                req_size = "1080x1920"
-            eff_im_prompt = (
-                re.sub(r"<(?:Picture|Image)\s*(\d+)\s*>", lambda m: f"图{m.group(1)}", clean_prompt, flags=re.IGNORECASE)
-                if is_dp_pool
-                else clean_prompt
-            )
-            body = {"model": eff_im_mod, "prompt": eff_im_prompt, "size": req_size}
-
-            b64_refs = [_encode_image_ref_data_uri(rf) for rf in ref_files[:5]]
-            if is_dp_pool:
-                body["ratio"] = "9:16" if req_size in {"1080x1920", "720x1280", "1440x2560"} else "1:1"
-                body["response_format"] = "url"
-                if b64_refs:
-                    body["reference_images"] = b64_refs
-            elif protocol == "ark_image":
-                body["response_format"] = "b64_json"
-                if b64_refs:
-                    body["image"] = b64_refs[0]
-                    if len(b64_refs) > 1:
-                        body["reference_images"] = b64_refs
-            else:
-                body["n"] = 1
-
-            _TRANSIENT_IMG_GATEWAY_CODES = {408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
-            _NON_RETRY_CLIENT_CODES = {400, 401, 403, 404, 413, 422}
-            data_arr: list[Any] = [{}]
-            avail_dp_cnt = 1
-            pool_acct_ids: list[str] = []
-            if is_dp_pool:
-                avail_dp_cnt, pool_acct_ids = self._get_cached_doubao_pool_accounts(gateway=base, api_key=key)
-            max_im_tries = min(5, max(3, avail_dp_cnt)) if is_dp_pool else 3
-            local_excluded_accts: set[str] = set()
-            last_im_exc: Exception | None = None
-
-            for _im_try in range(max_im_tries):
-                req_headers = dict(headers)
-                leased_acct = ""
-                if is_dp_pool:
-                    leased_acct = self._lease_doubao_account_hint(pool_acct_ids, local_excluded_accts)
-                    if leased_acct:
-                        req_headers["X-Doubao-Account-Id"] = leased_acct
-                    all_excl = sorted(local_excluded_accts | set(self.get_doubao_failed_accounts_snapshot().keys()))
-                    if all_excl:
-                        req_headers["X-Exclude-Accounts"] = ",".join(all_excl[:16])
-                    if _im_try > 0:
-                        req_headers["Connection"] = "close"
-                        req_headers["X-Pool-Retry"] = str(_im_try)
-                req_timeout = (12.0, 165.0) if is_dp_pool else (15.0, 180.0)
-                resp = None
+            if resolution or size:
+                img_cfg: dict[str, Any] = {}
+                if resolution in {"1K", "2K", "4K"}:
+                    img_cfg["imageSize"] = resolution
+                if size in {"1080x1920", "720x1280", "1024x1536", "1440x2560"}:
+                    img_cfg["aspectRatio"] = "9:16"
+                elif size in {"1920x1080", "1280x720", "1536x1024"}:
+                    img_cfg["aspectRatio"] = "16:9"
+                if img_cfg:
+                    body_g["generationConfig"]["imageConfig"] = img_cfg
+            hdrs_g: dict[str, str] = {"x-goog-api-key": key, "Content-Type": "application/json"}
+            if "googleapis.com" not in base_low:
+                hdrs_g["Authorization"] = f"Bearer {key}"
+            gem_bases = [_gemini_v1beta_base(base)]
+            if base not in gem_bases and "/v1" in base_low:
+                gem_bases.append(base)
+            last_st_g = 0
+            last_err_g = ""
+            eff_g_mod = model or "gemini-2.5-flash-image"
+            for gb in gem_bases:
+                url_g = f"{gb}/models/{quote(eff_g_mod, safe='-._')}:generateContent"
+                rg = _send_http("POST", url_g, headers=hdrs_g, json=body_g, timeout=(15.0, 165.0))
                 try:
-                    resp = _send_http("POST", f"{base}/images/generations", headers=req_headers, json=body, timeout=req_timeout)
-                    resp_hdrs = getattr(resp, "headers", None) or {}
-                    used_acct = str(
-                        resp_hdrs.get("X-Doubao-Account-Id")
-                        or resp_hdrs.get("X-Account-Id")
-                        or leased_acct
-                        or ""
-                    ).strip()
-                    if resp.status_code >= 400:
-                        err_msg = ""
+                    last_st_g = rg.status_code
+                    if rg.status_code in {400, 422} and "imageConfig" in (body_g.get("generationConfig") or {}):
+                        rg.close()
+                        body_no_cfg = copy.deepcopy(body_g)
+                        body_no_cfg["generationConfig"].pop("imageConfig", None)
+                        rg = _send_http("POST", url_g, headers=hdrs_g, json=body_no_cfg, timeout=(15.0, 165.0))
+                        last_st_g = rg.status_code
+                    if 200 <= rg.status_code < 300:
+                        ib, iu = _extract_image_from_any_json(rg.json() or {})
+                        if ib or iu:
+                            return ib, iu, rg.status_code, ""
+                        last_err_g = "Gemini 接口未返回图像内容"
+                    else:
                         try:
-                            rj = resp.json() or {}
-                            if not used_acct and isinstance(rj, dict):
-                                used_acct = str(rj.get("account_id") or rj.get("account") or "").strip()
-                            err_msg = str(rj.get("detail") or (rj.get("error") or {}).get("message") or rj.get("message") or "")
+                            rj_e = rg.json() or {}
+                            last_err_g = str((rj_e.get("error") or {}).get("message") or rj_e.get("message") or rj_e.get("detail") or "")
                         except Exception:
-                            raw_err_txt = (resp.text or "").strip()
-                            if "<!doctype html" in raw_err_txt.lower() or "<html" in raw_err_txt.lower():
-                                err_msg = (
-                                    "豆包池网关等待超时 (HTTP 524)"
-                                    if resp.status_code == 524
-                                    else f"上游网关临时繁忙 (HTTP {resp.status_code})"
-                                )
-                            else:
-                                err_msg = raw_err_txt[:180]
-                        non_retry_fatal = (
-                            resp.status_code in _NON_RETRY_CLIENT_CODES
-                            or any(tok in err_msg for tok in ("内容审核", "敏感内容", "违规", "尚未绑定", "无效密钥", "无可用账号"))
+                            last_err_g = (rg.text or "").strip()[:180]
+                        if rg.status_code == 404 and len(gem_bases) > 1:
+                            continue
+                finally:
+                    rg.close()
+                break
+            return None, "", last_st_g, last_err_g
+
+        def _try_openai_chat_image() -> tuple[bytes | None, str, int, str]:
+            v1_b = _openai_v1_base(base)
+            hdrs_c = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+            aspect_hint = "（输出比例 9:16 竖屏高清图，直接输出生成图像）" if size in {"1080x1920", "720x1280", "1024x1536", "1440x2560"} else ""
+            if b64_refs:
+                u_content: Any = [{"type": "text", "text": clean_prompt + aspect_hint}]
+                for uri_c in b64_refs:
+                    u_content.append({"type": "image_url", "image_url": {"url": uri_c}})
+            else:
+                u_content = clean_prompt + aspect_hint
+            body_c = {
+                "model": model or "gpt-4o-image",
+                "messages": [{"role": "user", "content": u_content}],
+                "stream": False,
+            }
+            rc = _send_http("POST", f"{v1_b}/chat/completions", headers=hdrs_c, json=body_c, timeout=(15.0, 180.0))
+            try:
+                if 200 <= rc.status_code < 300:
+                    ib, iu = _extract_image_from_any_json(rc.json() or {})
+                    if ib or iu:
+                        return ib, iu, rc.status_code, ""
+                    return None, "", rc.status_code, "对话生图接口未在回复中返回图像数据"
+                try:
+                    rj_c = rc.json() or {}
+                    err_c = str((rj_c.get("error") or {}).get("message") or rj_c.get("message") or rj_c.get("detail") or "")
+                except Exception:
+                    err_c = (rc.text or "").strip()[:180]
+                return None, "", rc.status_code, err_c
+            finally:
+                rc.close()
+
+        def _try_sub2api_batch_image() -> tuple[bytes | None, str, int, str]:
+            v1_b = _openai_v1_base(base)
+            hdrs_sb = {
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "Idempotency-Key": f"guashop-{uuid.uuid4().hex[:16]}",
+            }
+            ref_objs = [
+                {
+                    "id": f"ref_{idx_r + 1}",
+                    "type": "reference",
+                    "mime_type": r_mime,
+                    "data": r_b64,
+                }
+                for idx_r, (_rf, _rb, r_mime, _rext, r_b64, _ruri) in enumerate(packed_refs)
+            ]
+            item_obj: dict[str, Any] = {
+                "custom_id": "img_001",
+                "prompt": clean_prompt,
+                "output_count": 1,
+            }
+            if ref_objs:
+                item_obj["reference_images"] = ref_objs
+            body_sb = {
+                "model": model or "gemini-2.5-flash-image",
+                "task_name": f"guashop_{int(time.time())}",
+                "image_size": "2K" if resolution == "2K" else "1K",
+                "response_mime_type": "image/png",
+                "items": [item_obj],
+            }
+            rsb = _send_http("POST", f"{v1_b}/images/batches", headers=hdrs_sb, json=body_sb, timeout=(15.0, 90.0))
+            try:
+                if not (200 <= rsb.status_code < 300):
+                    try:
+                        rj_sb = rsb.json() or {}
+                        err_sb = str((rj_sb.get("error") or {}).get("message") or rj_sb.get("message") or rj_sb.get("detail") or "")
+                    except Exception:
+                        err_sb = (rsb.text or "").strip()[:180]
+                    return None, "", rsb.status_code, err_sb
+                b_info = rsb.json() or {}
+            finally:
+                rsb.close()
+            batch_id = str(b_info.get("id") or "").strip()
+            if not batch_id:
+                return None, "", 500, "批量生图接口未返回批次 ID"
+            poll_hdrs = {"Authorization": f"Bearer {key}"}
+            deadline_sb = time.monotonic() + 175.0
+            while time.monotonic() < deadline_sb:
+                time.sleep(1.8)
+                pr_sb = _send_http("GET", f"{v1_b}/images/batches/{quote(batch_id)}", headers=poll_hdrs, timeout=(10.0, 30.0))
+                try:
+                    if not (200 <= pr_sb.status_code < 300):
+                        continue
+                    st_obj = pr_sb.json() or {}
+                finally:
+                    pr_sb.close()
+                st_s = str(st_obj.get("status") or "").lower()
+                if st_s in {"completed", "succeeded", "done", "partial_completed", "partially_completed"}:
+                    ir_sb = _send_http("GET", f"{v1_b}/images/batches/{quote(batch_id)}/items", headers=poll_hdrs, timeout=(10.0, 30.0))
+                    try:
+                        ir_sb.raise_for_status()
+                        items_json = ir_sb.json() or {}
+                    finally:
+                        ir_sb.close()
+                    items_list = items_json.get("items") if isinstance(items_json, dict) else (items_json if isinstance(items_json, list) else [])
+                    if items_list and isinstance(items_list[0], dict):
+                        it0 = items_list[0]
+                        ib_direct, iu_direct = _extract_image_from_any_json(it0)
+                        if ib_direct or iu_direct:
+                            return ib_direct, iu_direct, 200, ""
+                        item_id = str(it0.get("id") or it0.get("item_id") or "img_001")
+                        cr_sb = _send_http(
+                            "GET",
+                            f"{v1_b}/images/batches/{quote(batch_id)}/items/{quote(item_id)}/content?image_index=0",
+                            headers=poll_hdrs,
+                            timeout=(15.0, 90.0),
                         )
-                        can_switch_pool_acct = is_dp_pool and (not non_retry_fatal) and (_im_try < max_im_tries - 1)
-                        if (not non_retry_fatal) and (
-                            can_switch_pool_acct or (resp.status_code in _TRANSIENT_IMG_GATEWAY_CODES and _im_try < max_im_tries - 1)
-                        ):
-                            bad_tag = used_acct or f"slot_{_im_try + 1}"
-                            local_excluded_accts.add(bad_tag)
-                            if is_dp_pool:
-                                self.record_doubao_account_failure(bad_tag, f"HTTP {resp.status_code}: {err_msg}")
+                        try:
+                            if 200 <= cr_sb.status_code < 300 and len(cr_sb.content) > 256:
+                                return cr_sb.content, "", 200, ""
+                        finally:
+                            cr_sb.close()
+                    dl_sb = _send_http("GET", f"{v1_b}/images/batches/{quote(batch_id)}/download", headers=poll_hdrs, timeout=(15.0, 90.0))
+                    try:
+                        if 200 <= dl_sb.status_code < 300 and len(dl_sb.content) > 256:
+                            raw_dl = dl_sb.content
+                            if raw_dl[:2] == b"PK":
+                                import io
+                                import zipfile
+
+                                with zipfile.ZipFile(io.BytesIO(raw_dl)) as zf:
+                                    for zname in zf.namelist():
+                                        if zname.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+                                            return zf.read(zname), "", 200, ""
+                            else:
+                                return raw_dl, "", 200, ""
+                    finally:
+                        dl_sb.close()
+                    return None, "", 500, "批次已完成但未读取到图像内容"
+                if st_s in TERMINAL_FAILURE_STATUSES:
+                    return None, "", 500, str(st_obj.get("error") or st_obj.get("message") or f"批量生图失败 ({st_s})")
+            return None, "", 504, "批量生图轮询超时"
+
+        is_gemini_like = (not is_dp_pool) and (
+            protocol == "gemini"
+            or (protocol == "images" and any(k in model_low for k in ("gemini", "imagen", "nano-banana")))
+        )
+        is_chat_img_like = (not is_dp_pool) and (protocol == "images") and any(
+            k in model_low for k in ("gpt-4o-image", "gpt-4o-all", "sora_image", "sora-image", "grok-2-image", "grok-image")
+        )
+
+        if is_gemini_like:
+            ib_g, iu_g, st_g, err_g = _try_gemini_native()
+            if ib_g or iu_g:
+                img_bytes, img_url = ib_g, iu_g
+            elif st_g == 401:
+                raise ValueError(f"云端生图密钥鉴权失败（HTTP 401）：{err_g or '请检查 API Key 是否有效'}")
+            elif "googleapis.com" not in base_low:
+                ib_c, iu_c, st_c, err_c = _try_openai_chat_image()
+                if ib_c or iu_c:
+                    img_bytes, img_url = ib_c, iu_c
+                elif "sraiapi" in base_low or st_g in {400, 403, 404, 405} or st_c in {400, 403, 404, 405}:
+                    ib_sb, iu_sb, st_sb, err_sb = _try_sub2api_batch_image()
+                    if ib_sb or iu_sb:
+                        img_bytes, img_url = ib_sb, iu_sb
+                    else:
+                        protocol = "images"
+                        is_gemini_like = False
+                if not img_bytes and not img_url and is_gemini_like:
+                    raise ValueError(f"云端生图接口返回异常（HTTP {st_g or st_c}）：{err_g or err_c or '未返回图像数据'}")
+            else:
+                if st_g >= 400:
+                    raise ValueError(f"Gemini 生图接口返回异常（HTTP {st_g}）：{err_g}")
+
+        if (not is_gemini_like) and (not img_bytes) and (not img_url) and protocol in {"ark_image", "images"}:
+            if is_chat_img_like:
+                ib_cm, iu_cm, st_cm, err_cm = _try_openai_chat_image()
+                if ib_cm or iu_cm:
+                    img_bytes, img_url = ib_cm, iu_cm
+                elif st_cm == 401:
+                    raise ValueError(f"云端生图密钥鉴权失败（HTTP 401）：{err_cm or '请检查 API Key'}")
+
+            if (not img_bytes) and (not img_url):
+                eff_base = base if (is_dp_pool or protocol == "ark_image") else _openai_v1_base(base)
+                headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+                eff_im_mod = model
+                if is_dp_pool:
+                    if eff_im_mod in {"", "doubao-seedream-5-0-flash-260915"}:
+                        eff_im_mod = "doubao-seedream-5.0-flash"
+                    elif eff_im_mod == "doubao-seedream-5-0-pro-260915":
+                        eff_im_mod = "doubao-seedream-5.0-pro"
+                req_size = resolution or size or ("1080x1920" if is_dp_pool else "1024x1536")
+                if is_dp_pool and req_size == "1024x1536":
+                    req_size = "1080x1920"
+                eff_im_prompt = (
+                    re.sub(r"<(?:Picture|Image)\s*(\d+)\s*>", lambda m: f"图{m.group(1)}", clean_prompt, flags=re.IGNORECASE)
+                    if is_dp_pool
+                    else clean_prompt
+                )
+                body = {"model": eff_im_mod, "prompt": eff_im_prompt, "size": req_size}
+
+                use_openai_edits = (protocol == "images") and (not is_dp_pool) and bool(packed_refs)
+                if is_dp_pool:
+                    body["ratio"] = "9:16" if req_size in {"1080x1920", "720x1280", "1440x2560"} else "1:1"
+                    body["response_format"] = "url"
+                    if b64_refs:
+                        body["reference_images"] = b64_refs
+                elif protocol == "ark_image":
+                    body["response_format"] = "b64_json"
+                    if len(b64_refs) > 1:
+                        body["image"] = b64_refs
+                    elif len(b64_refs) == 1:
+                        body["image"] = b64_refs[0]
+                else:
+                    body["n"] = 1
+                    if b64_refs:
+                        body["image"] = b64_refs[0] if len(b64_refs) == 1 else b64_refs
+                        body["reference_images"] = b64_refs
+
+                _TRANSIENT_IMG_GATEWAY_CODES = {408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
+                _NON_RETRY_CLIENT_CODES = {400, 401, 403, 404, 413, 422}
+                avail_dp_cnt = 1
+                pool_acct_ids: list[str] = []
+                if is_dp_pool:
+                    avail_dp_cnt, pool_acct_ids = self._get_cached_doubao_pool_accounts(gateway=eff_base, api_key=key)
+                max_im_tries = min(5, max(3, avail_dp_cnt)) if is_dp_pool else 2
+                local_excluded_accts: set[str] = set()
+                last_im_exc: Exception | None = None
+                last_http_status = 0
+                last_http_err_msg = ""
+
+                for _im_try in range(max_im_tries):
+                    req_headers = dict(headers)
+                    leased_acct = ""
+                    if is_dp_pool:
+                        leased_acct = self._lease_doubao_account_hint(pool_acct_ids, local_excluded_accts)
+                        safe_leased = self._safe_ascii_header_val(leased_acct)
+                        if safe_leased:
+                            req_headers["X-Doubao-Account-Id"] = safe_leased
+                        all_excl = sorted(local_excluded_accts | set(self.get_doubao_failed_accounts_snapshot().keys()))
+                        safe_excl = [self._safe_ascii_header_val(a) for a in all_excl]
+                        safe_excl = [a for a in safe_excl if a]
+                        if safe_excl:
+                            req_headers["X-Exclude-Accounts"] = ",".join(safe_excl[:16])
+                        if _im_try > 0:
+                            req_headers["Connection"] = "close"
+                            req_headers["X-Pool-Retry"] = str(_im_try)
+                    req_timeout = (12.0, 165.0) if is_dp_pool else (15.0, 180.0)
+                    resp = None
+                    try:
+                        if use_openai_edits:
+                            edit_headers = {"Authorization": f"Bearer {key}"}
+                            form_data = {
+                                "model": eff_im_mod,
+                                "prompt": eff_im_prompt,
+                                "size": req_size,
+                                "n": "1",
+                            }
+                            if _im_try > 0:
+                                edit_headers["Connection"] = "close"
+                            files_payload: list[tuple[str, tuple[str, bytes, str]]] = []
+                            for idx_rf, (_rf, r_bytes, r_mime, r_ext, _rb64, _ruri) in enumerate(packed_refs):
+                                files_payload.append(("image", (f"ref_{idx_rf + 1}{r_ext}", r_bytes, r_mime)))
+                            resp = _send_http(
+                                "POST",
+                                f"{eff_base}/images/edits",
+                                headers=edit_headers,
+                                data=form_data,
+                                files=files_payload,
+                                timeout=req_timeout,
+                            )
+                            if resp.status_code in {400, 404, 405, 415, 422, 500, 501}:
+                                resp.close()
+                                use_openai_edits = False
+                                resp = _send_http("POST", f"{eff_base}/images/generations", headers=req_headers, json=body, timeout=req_timeout)
+                        else:
+                            resp = _send_http("POST", f"{eff_base}/images/generations", headers=req_headers, json=body, timeout=req_timeout)
+                        resp_hdrs = getattr(resp, "headers", None) or {}
+                        used_acct = str(
+                            resp_hdrs.get("X-Doubao-Account-Id")
+                            or resp_hdrs.get("X-Account-Id")
+                            or leased_acct
+                            or ""
+                        ).strip()
+                        if resp.status_code >= 400:
+                            last_http_status = resp.status_code
+                            err_msg = ""
+                            try:
+                                rj = resp.json() or {}
+                                if not used_acct and isinstance(rj, dict):
+                                    used_acct = str(rj.get("account_id") or rj.get("account") or "").strip()
+                                err_msg = str(rj.get("detail") or (rj.get("error") or {}).get("message") or rj.get("message") or "")
+                            except Exception:
+                                raw_err_txt = (resp.text or "").strip()
+                                if "<!doctype html" in raw_err_txt.lower() or "<html" in raw_err_txt.lower():
+                                    err_msg = (
+                                        "豆包池网关等待超时 (HTTP 524)"
+                                        if resp.status_code == 524
+                                        else f"上游网关临时繁忙 (HTTP {resp.status_code})"
+                                    )
+                                else:
+                                    err_msg = raw_err_txt[:180]
+                            last_http_err_msg = err_msg
+                            non_retry_fatal = (
+                                resp.status_code in _NON_RETRY_CLIENT_CODES
+                                or any(tok in err_msg for tok in ("内容审核", "敏感内容", "违规", "尚未绑定", "无效密钥", "无可用账号"))
+                            )
+                            can_switch_pool_acct = is_dp_pool and (not non_retry_fatal) and (_im_try < max_im_tries - 1)
+                            if (not non_retry_fatal) and (
+                                can_switch_pool_acct or (resp.status_code in _TRANSIENT_IMG_GATEWAY_CODES and _im_try < max_im_tries - 1)
+                            ):
+                                bad_tag = used_acct or f"slot_{_im_try + 1}"
+                                local_excluded_accts.add(bad_tag)
+                                if is_dp_pool:
+                                    self.record_doubao_account_failure(bad_tag, f"HTTP {resp.status_code}: {err_msg}")
+                                    self._emit_pool_log(
+                                        f"[豆包池换号补齐] 图片 {out_p.name} 账号({bad_tag})异常(HTTP {resp.status_code})，已记录并切换其他空闲账号重试 ({_im_try + 1}/{max_im_tries - 1})",
+                                        level="WARN",
+                                    )
+                                time.sleep(0.5 + 0.35 * _im_try)
+                                continue
+                            break
+
+                        rj_ok = resp.json() or {}
+                        if not used_acct and isinstance(rj_ok, dict):
+                            used_acct = str(rj_ok.get("account_id") or rj_ok.get("account") or "").strip()
+                        ib_ext, iu_ext = _extract_image_from_any_json(rj_ok)
+                        if not ib_ext and not iu_ext:
+                            if is_dp_pool and _im_try < max_im_tries - 1:
+                                bad_tag = used_acct or f"empty_{_im_try + 1}"
+                                local_excluded_accts.add(bad_tag)
+                                self.record_doubao_account_failure(bad_tag, "返回空图片结果")
                                 self._emit_pool_log(
-                                    f"[豆包池换号补齐] 图片 {out_p.name} 账号({bad_tag})异常(HTTP {resp.status_code})，已记录并切换其他空闲账号重试 ({_im_try + 1}/{max_im_tries - 1})",
+                                    f"[豆包池换号补齐] 图片 {out_p.name} 账号({bad_tag})返回空数据，已记录并切换其他账号补生 ({_im_try + 1}/{max_im_tries - 1})",
                                     level="WARN",
                                 )
-                            time.sleep(0.5 + 0.35 * _im_try)
-                            continue
-                        raise ValueError(f"云端生图接口返回异常（HTTP {resp.status_code}）：{err_msg or resp.reason}")
-
-                    rj_ok = resp.json() or {}
-                    if not used_acct and isinstance(rj_ok, dict):
-                        used_acct = str(rj_ok.get("account_id") or rj_ok.get("account") or "").strip()
-                    data_arr = rj_ok.get("data") or []
-                    first_chk = data_arr[0] if data_arr and isinstance(data_arr[0], dict) else {}
-                    if not (first_chk.get("b64_json") or first_chk.get("download_url") or first_chk.get("url")):
-                        if is_dp_pool and _im_try < max_im_tries - 1:
-                            bad_tag = used_acct or f"empty_{_im_try + 1}"
+                                time.sleep(0.5)
+                                continue
+                            last_http_status = 200
+                            last_http_err_msg = "云端图片接口未返回有效图像数据"
+                            break
+                        img_bytes, img_url = ib_ext, iu_ext
+                        last_im_exc = None
+                        break
+                    except (requests.RequestException, ssl.SSLError) as net_im_exc:
+                        last_im_exc = net_im_exc
+                        if _im_try < max_im_tries - 1:
+                            bad_tag = leased_acct or f"timeout_{_im_try + 1}"
                             local_excluded_accts.add(bad_tag)
-                            self.record_doubao_account_failure(bad_tag, "返回空图片结果")
-                            self._emit_pool_log(
-                                f"[豆包池换号补齐] 图片 {out_p.name} 账号({bad_tag})返回空数据，已记录并切换其他账号补生 ({_im_try + 1}/{max_im_tries - 1})",
-                                level="WARN",
-                            )
-                            time.sleep(0.5)
+                            if is_dp_pool:
+                                self.record_doubao_account_failure(bad_tag, f"网络/超时: {net_im_exc}")
+                                self._emit_pool_log(
+                                    f"[豆包池换号补齐] 图片 {out_p.name} 账号({bad_tag})响应超时，已记录隔离并换号补生 ({_im_try + 1}/{max_im_tries - 1})",
+                                    level="WARN",
+                                )
+                            time.sleep(0.6 + 0.4 * _im_try)
                             continue
-                        raise RuntimeError("云端图片接口未返回有效图像数据")
-                    last_im_exc = None
-                    break
-                except (requests.RequestException, ssl.SSLError) as net_im_exc:
-                    last_im_exc = net_im_exc
-                    if _im_try < max_im_tries - 1:
-                        bad_tag = leased_acct or f"timeout_{_im_try + 1}"
-                        local_excluded_accts.add(bad_tag)
-                        if is_dp_pool:
-                            self.record_doubao_account_failure(bad_tag, f"网络/超时: {net_im_exc}")
-                            self._emit_pool_log(
-                                f"[豆包池换号补齐] 图片 {out_p.name} 账号({bad_tag})响应超时，已记录隔离并换号补生 ({_im_try + 1}/{max_im_tries - 1})",
-                                level="WARN",
-                            )
-                        time.sleep(0.6 + 0.4 * _im_try)
-                        continue
-                    raise ValueError(f"云端生图请求超时或连接中断：{net_im_exc}") from None
-                finally:
-                    if resp is not None:
-                        try:
-                            resp.close()
-                        except Exception:
-                            pass
-            if last_im_exc is not None and not data_arr:
-                raise ValueError(f"云端生图多次换号重试后仍失败：{last_im_exc}") from None
-            first_item = data_arr[0] if data_arr and isinstance(data_arr[0], dict) else {}
-            if first_item.get("b64_json"):
-                img_bytes = base64.b64decode(first_item["b64_json"])
-            elif first_item.get("download_url") or first_item.get("url"):
-                img_url = str(first_item.get("download_url") or first_item.get("url") or "")
-        else:
+                        raise ValueError(f"云端生图请求超时或连接中断：{net_im_exc}") from None
+                    finally:
+                        if resp is not None:
+                            try:
+                                resp.close()
+                            except Exception:
+                                pass
+
+                if (not img_bytes) and (not img_url) and (not is_dp_pool) and protocol == "images" and last_http_status != 401:
+                    if not is_chat_img_like:
+                        ib_fb, iu_fb, _st_fb, err_fb = _try_openai_chat_image()
+                        if ib_fb or iu_fb:
+                            img_bytes, img_url = ib_fb, iu_fb
+                        elif err_fb and not last_http_err_msg:
+                            last_http_err_msg = err_fb
+                    if (not img_bytes) and (not img_url) and ("sraiapi" in base_low or last_http_status in {400, 403, 404, 405}):
+                        ib_sb2, iu_sb2, _st_sb2, err_sb2 = _try_sub2api_batch_image()
+                        if ib_sb2 or iu_sb2:
+                            img_bytes, img_url = ib_sb2, iu_sb2
+                        elif err_sb2 and not last_http_err_msg:
+                            last_http_err_msg = err_sb2
+
+                if (not img_bytes) and (not img_url):
+                    if last_im_exc is not None:
+                        raise ValueError(f"云端生图多次换号重试后仍失败：{last_im_exc}") from None
+                    if last_http_status >= 400:
+                        raise ValueError(f"云端生图接口返回异常（HTTP {last_http_status}）：{last_http_err_msg or '请求失败'}")
+                    raise RuntimeError(last_http_err_msg or "云端图片接口未返回有效图像数据")
+        elif protocol not in {"gemini", "ark_image", "images"}:
             raise ValueError(f"暂不支持该云端图片协议直接调用：{protocol}")
 
         try:
             if img_bytes:
                 part_p.write_bytes(img_bytes)
             elif img_url:
-                dl_headers: dict[str, str] = {"Referer": "https://www.doubao.com/"}
-                if is_doubao_pool_profile(prof) and img_url.startswith(base[: max(8, base.find("/v1") if "/v1" in base else len(base))]):
+                dl_headers: dict[str, str] = {"User-Agent": "Mozilla/5.0"}
+                if is_dp_pool or any(d in img_url.lower() for d in ("doubao.com", "byteimg.com", "volces.com")):
+                    dl_headers["Referer"] = "https://www.doubao.com/"
+                if _is_same_host(base, img_url):
                     dl_headers["Authorization"] = f"Bearer {key}"
                 dl_last_err: Exception | None = None
                 for _dl_attempt in range(3):
@@ -3032,11 +3579,14 @@ class ModelHub:
                 for _v_try in range(max_v_tries):
                     v_hdrs = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
                     leased_v = self._lease_doubao_account_hint(pool_v_accts, excl_v_accts)
-                    if leased_v:
-                        v_hdrs["X-Doubao-Account-Id"] = leased_v
+                    safe_leased_v = self._safe_ascii_header_val(leased_v)
+                    if safe_leased_v:
+                        v_hdrs["X-Doubao-Account-Id"] = safe_leased_v
                     all_v_excl = sorted(excl_v_accts | set(self.get_doubao_failed_accounts_snapshot().keys()))
-                    if all_v_excl:
-                        v_hdrs["X-Exclude-Accounts"] = ",".join(all_v_excl[:16])
+                    safe_v_excl = [self._safe_ascii_header_val(a) for a in all_v_excl]
+                    safe_v_excl = [a for a in safe_v_excl if a]
+                    if safe_v_excl:
+                        v_hdrs["X-Exclude-Accounts"] = ",".join(safe_v_excl[:16])
                     if _v_try > 0:
                         v_hdrs["Connection"] = "close"
                         v_hdrs["X-Pool-Retry"] = str(_v_try)

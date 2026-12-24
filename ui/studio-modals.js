@@ -1765,8 +1765,9 @@
     });
   }
 
-  async function openModelsModal() {
+  async function openModelsModal(opts) {
     const G = window.GuaShop;
+    const initKind = opts && typeof opts === "object" && typeof opts.defaultKind === "string" ? opts.defaultKind : "";
     let profiles = (G.state.models_state && G.state.models_state.profiles) || [];
     let presets = (G.state.models_state && G.state.models_state.presets) || [];
     try {
@@ -1810,7 +1811,9 @@
           <td>${G.escapeHtml(p.protocol || p.provider || "chat")}</td>
           <td class="tabular">${G.escapeHtml(p.model || "-")}</td>
           <td><span class="card-tag ${p.has_key ? "tag-green" : "tag-amber"}">${p.has_key ? "已配密钥" : "待填密钥"}</span></td>
-          <td style="text-align:right;">
+          <td style="text-align:right; white-space:nowrap;">
+            <button type="button" class="btn btn-xs" data-test-model="${G.escapeHtml(p.id)}">测试</button>
+            <button type="button" class="btn btn-xs" data-edit-model="${G.escapeHtml(p.id)}">编辑</button>
             <button type="button" class="btn btn-xs btn-danger-ghost" data-del-model="${G.escapeHtml(p.id)}">删除</button>
           </td>
         </tr>`;
@@ -1858,11 +1861,11 @@
           </div>
           <div class="form-row">
             <span class="form-row-label">接口地址</span>
-            <input type="text" class="ctrl-input" id="mdlBaseUrl" style="flex:1;" placeholder="https://api.openai.com/v1 或自建兼容网关地址" />
+            <input type="text" class="ctrl-input" id="mdlBaseUrl" style="flex:1;" placeholder="如 https://sraiapi.com/v1 或 https://api.openai.com/v1" />
           </div>
           <div class="form-row">
             <span class="form-row-label">模型名称</span>
-            <input type="text" class="ctrl-input" id="mdlModelId" style="flex:1;" placeholder="h3_video / deepseek-chat" />
+            <input type="text" class="ctrl-input" id="mdlModelId" style="flex:1;" placeholder="如 gemini-2.5-flash-image / gpt-image-1 / deepseek-chat" />
           </div>
           <input type="hidden" id="mdlProtocol" value="" />
           <input type="hidden" id="mdlPresetId" value="" />
@@ -1879,10 +1882,15 @@
       `,
       onMount(bodyEl, footEl) {
         bindModelCenterTabs(bodyEl);
+        if (initKind && bodyEl.querySelector("#mdlKind")) {
+          bodyEl.querySelector("#mdlKind").value = initKind;
+        }
+        let editingExistingId = "";
         bodyEl.querySelector("#mdlPresetQuick").addEventListener("change", (e) => {
           const idx = e.target.value;
           if (idx === "" || !presets[Number(idx)]) return;
           const pr = presets[Number(idx)];
+          editingExistingId = "";
           bodyEl.querySelector("#mdlKind").value = pr.kind || "video";
           bodyEl.querySelector("#mdlName").value = pr.name || "";
           bodyEl.querySelector("#mdlBaseUrl").value = pr.base || "";
@@ -1894,9 +1902,20 @@
 
         bodyEl.querySelector("#mdlKind").addEventListener("change", () => {
           bodyEl.querySelector("#mdlProtocol").value = "";
-          bodyEl.querySelector("#mdlPresetId").value = "";
+          if (!editingExistingId) {
+            bodyEl.querySelector("#mdlPresetId").value = "";
+          }
           bodyEl.querySelector("#mdlVisionFlag").value = "";
         });
+
+        const clearPresetOverrideOnCustomEdit = () => {
+          bodyEl.querySelector("#mdlProtocol").value = "";
+          if (!editingExistingId) {
+            bodyEl.querySelector("#mdlPresetId").value = "";
+          }
+        };
+        bodyEl.querySelector("#mdlBaseUrl").addEventListener("input", clearPresetOverrideOnCustomEdit);
+        bodyEl.querySelector("#mdlModelId").addEventListener("input", clearPresetOverrideOnCustomEdit);
 
         const jumpDpBtn = bodyEl.querySelector("#btnJumpDoubaoPool");
         if (jumpDpBtn) jumpDpBtn.addEventListener("click", () => openDoubaoPoolModal());
@@ -1926,6 +1945,44 @@
         });
 
         bodyEl.querySelector("#modelsTableBody").addEventListener("click", async (e) => {
+          const testBtn = e.target.closest("[data-test-model]");
+          if (testBtn) {
+            const pidTest = testBtn.dataset.testModel;
+            const origTxt = testBtn.textContent;
+            testBtn.disabled = true;
+            testBtn.textContent = "测试中...";
+            try {
+              const tRes = await G.rpc("models_test", { profile_id: pidTest });
+              G.toast((tRes && tRes.message) || "模型接口测试通过");
+            } catch (_err) {
+              /* rpc surfaces toast */
+            } finally {
+              testBtn.disabled = false;
+              testBtn.textContent = origTxt;
+            }
+            return;
+          }
+          const editBtn = e.target.closest("[data-edit-model]");
+          if (editBtn) {
+            const hit = profiles.find((p) => p && p.id === editBtn.dataset.editModel);
+            if (hit) {
+              editingExistingId = String(hit.id || "");
+              bodyEl.querySelector("#mdlKind").value = hit.kind || "image";
+              bodyEl.querySelector("#mdlName").value = hit.name || "";
+              bodyEl.querySelector("#mdlBaseUrl").value = hit.base || "";
+              bodyEl.querySelector("#mdlModelId").value = hit.model || "";
+              bodyEl.querySelector("#mdlProtocol").value = hit.protocol || "";
+              bodyEl.querySelector("#mdlPresetId").value = editingExistingId;
+              bodyEl.querySelector("#mdlVisionFlag").value = hit.vision === true ? "1" : hit.vision === false ? "0" : "";
+              bodyEl.querySelector("#mdlApiKey").value = "";
+              bodyEl.querySelector("#mdlApiKey").placeholder = hit.has_key
+                ? "留空保留原密钥；若更换接口地址请重新粘贴 API Key"
+                : "sk-... (Windows DPAPI 加密保存，绝不明文落盘)";
+              bodyEl.querySelector("#mdlBaseUrl").focus();
+              G.toast(`已载入「${hit.name || hit.id}」，可直接修改地址或模型名后点击保存`);
+            }
+            return;
+          }
           const del = e.target.closest("[data-del-model]");
           if (!del) return;
           const res = await G.rpc("models_delete", { profile_id: del.dataset.delModel });
@@ -1956,15 +2013,30 @@
           else if (visRaw === "0") profile.vision = false;
           const res = await G.rpc("models_save", { profile, api_key: apiKey });
           const next = (res && res.profiles) || profiles;
+          const savedProf = (res && res.profile) || null;
           profiles = next;
+          editingExistingId = "";
           G.state.models_state = Object.assign({}, G.state.models_state, res);
           bodyEl.querySelector("#modelsTableBody").innerHTML = renderRows(next);
           bodyEl.querySelector("#mdlApiKey").value = "";
+          bodyEl.querySelector("#mdlPresetId").value = "";
           G.populatePresetsAndVoices();
-          if (window.GuaCloneV2 && typeof window.GuaCloneV2.syncFromAppState === "function") {
+          if (savedProf && savedProf.id && window.GuaCloneV2) {
+            if (savedProf.kind === "image" && typeof window.GuaCloneV2.selectImageProfile === "function") {
+              window.GuaCloneV2.selectImageProfile(savedProf.id);
+            } else if (savedProf.kind === "video" && typeof window.GuaCloneV2.selectVideoProfile === "function") {
+              window.GuaCloneV2.selectVideoProfile(savedProf.id);
+            } else if (typeof window.GuaCloneV2.syncFromAppState === "function") {
+              window.GuaCloneV2.syncFromAppState();
+            }
+          } else if (window.GuaCloneV2 && typeof window.GuaCloneV2.syncFromAppState === "function") {
             window.GuaCloneV2.syncFromAppState();
           }
-          G.toast("模型账号已加密保存");
+          G.toast(
+            savedProf && savedProf.kind === "image"
+              ? `已保存并将当前生图引擎切换为：${savedProf.name || savedProf.id}`
+              : "模型账号已加密保存"
+          );
         });
       },
     });

@@ -1184,6 +1184,8 @@ class Service:
             res_del = self.model_hub.delete_profile(str(a.get("profile_id") or a.get("id") or ""))
             full_state = self.model_hub.list_profiles()
             return res_del | full_state
+        if m == "models_test":
+            return self.model_hub.test_model_profile(str(a.get("profile_id") or a.get("id") or ""))
         if m == "models_sync_peer":
             res_sync = self.model_hub.sync_keys_from_peer_guagua()
             full_state = self.model_hub.list_profiles()
@@ -1477,8 +1479,24 @@ class Service:
                 pre_eng = {"profile_name": "AI 生图引擎"}
 
             def _do_build(_upd: Any = None) -> dict[str, Any]:
-                if _upd:
-                    _upd({"progress": 12, "phase": f"正在裁剪参考视频并拆解分镜（已就绪生图引擎：{pre_eng.get('profile_name', '自动')}）…"})
+                mono_lock = threading.Lock()
+                mono_state = {"pct": 0}
+
+                def _mono_upd(payload: dict[str, Any]) -> None:
+                    if not callable(_upd) or not isinstance(payload, dict):
+                        return
+                    out_p = dict(payload)
+                    if "progress" in out_p and out_p["progress"] is not None:
+                        with mono_lock:
+                            cur_v = int(out_p["progress"])
+                            if cur_v < mono_state["pct"]:
+                                cur_v = mono_state["pct"]
+                            else:
+                                mono_state["pct"] = cur_v
+                            out_p["progress"] = cur_v
+                    _upd(out_p)
+
+                _mono_upd({"progress": 10, "phase": f"正在多线程拆解原视频镜头与版式（已就绪生图引擎：{pre_eng.get('profile_name', '自动')}）…"})
                 built_run = self.clone_v2.build_shot_table(
                     video_path=vp,
                     product_id=pid,
@@ -1501,7 +1519,8 @@ class Service:
                     replace_product=prod_enabled,
                     trim_start_sec=t_st_b,
                     trim_end_sec=t_ed_b,
-                    on_progress=_upd,
+                    fast_visual_stage=bool(gen_grid_cmp and not a.get("produce_immediately", False)),
+                    on_progress=_mono_upd,
                 )
                 if gen_grid_cmp:
                     built_run = self.clone_v2.generate_storyboard_comparison(
@@ -1509,7 +1528,7 @@ class Service:
                         image_engine=img_eng_b,
                         image_profile_id=img_prof_b,
                         force_regenerate=True,
-                        on_progress=_upd,
+                        on_progress=_mono_upd,
                     )
                 return built_run
 

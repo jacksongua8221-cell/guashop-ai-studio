@@ -4447,6 +4447,7 @@ class CloneV2Engine:
         replace_product: bool = True,
         trim_start_sec: float = 0.0,
         trim_end_sec: float | None = None,
+        fast_visual_stage: bool = False,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Break down `video_path` (auto-cropped to `[trim_start_sec, trim_end_sec]` when specified),
@@ -4493,12 +4494,15 @@ class CloneV2Engine:
             product_name="目标商品",
             vision_profile_id=vision_profile_id,
             user_mask_path=mask_image,
+            skip_remote_vlm=bool(fast_visual_stage),
         )
         f_shots = list(forensics.get("shots") or [])
 
-        # Skip redundant Whisper ASR `analyze_reference_video` when physical forensic cuts exist and user already supplied `custom_script`!
+        # Skip redundant Whisper ASR + 2nd VLM `analyze_reference_video` when physical forensic cuts exist
+        # and either `custom_script` is already supplied OR we are in fast Stage 1 visual comparison grid preview!
         has_custom_ready = bool(str(custom_script or "").strip()) or is_dance_mode
-        if len(f_shots) >= 1 and has_custom_ready:
+        deferred_asr_pending = bool(fast_visual_stage and not has_custom_ready and not is_dance_mode)
+        if len(f_shots) >= 1 and (has_custom_ready or fast_visual_stage):
             bd_shots = []
             for f_i, fs in enumerate(f_shots):
                 fst = float(fs["start_sec"])
@@ -4539,7 +4543,7 @@ class CloneV2Engine:
             }]
 
         if on_progress:
-            on_progress({"progress": 34, "phase": "正在对齐分镜动作骨架与目标商品台词…"})
+            on_progress({"progress": 26 if fast_visual_stage else 34, "phase": "原视频物理分镜对齐完成，准备并发提取无字底版…"})
 
         # Reconcile shot boundaries with frame-accurate hard cuts when >=2 physical camera cuts exist
         if len(f_shots) >= 2:
@@ -4635,6 +4639,15 @@ class CloneV2Engine:
                 s_d["keywords"] = []
                 s_d["compliance_hits"] = []
             rew_titles_auto = []
+        elif deferred_asr_pending:
+            rewritten = copy.deepcopy(raw_shots)
+            for s_def in rewritten:
+                s_def.setdefault("spoken_line", "")
+                s_def["char_count"] = len(str(s_def.get("spoken_line") or ""))
+                s_def["target_char_budget"] = max(4, int(round(float(s_def.get("duration_sec") or 2.5) * 4.2)))
+                s_def.setdefault("keywords", [])
+                s_def.setdefault("compliance_hits", [])
+            rew_titles_auto = []
         else:
             has_any_target_prod_text = bool(
                 str(prod.get("name") or "").strip()
@@ -4721,12 +4734,16 @@ class CloneV2Engine:
 
             desens_kf = desens_dir / f"shot_{idx + 1:02d}_desens.png"
             should_blur_face = (str(clone_submode or "").strip() in {"person_swap", "full_reskin", "dance_motion"}) and bool(person_image)
-            create_desensitized_layout_frame(
-                orig_kf,
-                desens_kf,
-                user_mask_path=mask_image,
-                blur_person_face=should_blur_face,
-            )
+            if fast_visual_stage and (not should_blur_face) and (not str(mask_image or "").strip()):
+                if orig_kf.resolve() != desens_kf.resolve():
+                    shutil.copy2(str(orig_kf), str(desens_kf))
+            else:
+                create_desensitized_layout_frame(
+                    orig_kf,
+                    desens_kf,
+                    user_mask_path=mask_image,
+                    blur_person_face=should_blur_face,
+                )
 
             tech_tags = self._build_technique_tags(sh, idx)
             if coords_10.get("shot_scale"):
@@ -4855,6 +4872,7 @@ class CloneV2Engine:
             "ok": True,
             "run_id": run_id,
             "status": "shot_table_ready",
+            "deferred_asr_pending": deferred_asr_pending,
             "video_path": str(vpath),
             "ref_video_path": str(vpath),
             "orig_video_path": str(orig_vpath),
@@ -5234,6 +5252,30 @@ class CloneV2Engine:
         eff_replace_prod = False if is_dance_mode else bool(run.get("replace_product", True))
         raw_prod_imgs = [] if (not eff_replace_prod) else list(run.get("product_images") or self._extract_product_image_paths(prod))
         strategy = str(run.get("script_strategy") or "cross_product_rewrite")
+        from concurrent.futures import Future, ThreadPoolExecutor
+
+        # Run deferred ASR + cue alignment concurrently in the background WHILE extracting layouts & generating AI grids!
+        # Zero seconds added to pre-image breakdown latency, and Stage 2 receives complete spoken lines upon load.
+        need_bg_asr = (
+            (not is_dance_mode)
+            and bool(run.get("deferred_asr_pending"))
+            and not any(str(s.get("spoken_line") or "").strip() for s in shots)
+        )
+        bg_asr_pool: ThreadPoolExecutor | None = None
+        bg_asr_fut: Future[list[dict[str, Any]]] | None = None
+        if need_bg_asr:
+            def _extract_cues_bg() -> list[dict[str, Any]]:
+                from .forensics_1to1 import annotate_offscreen_partner_cues
+
+                return annotate_offscreen_partner_cues(
+                    self.clone_studio._align_audio_cues(
+                        str(run["video_path"]),
+                        hotwords=str(prod.get("brand_hotwords") or "")[:64],
+                    )
+                )
+
+            bg_asr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cv2-bg-asr")
+            bg_asr_fut = bg_asr_pool.submit(_extract_cues_bg)
         eff_img_engine = str(image_engine or run.get("image_engine") or "auto").strip() or "auto"
         eff_img_prof = str(image_profile_id if image_profile_id is not None and str(image_profile_id).strip() != "" else ("" if str(image_engine or "").strip() in {"codex_cli", "codex_cli_manual", "doubao_pool", "auto"} else (run.get("image_profile_id") or ""))).strip()
         run["image_engine"] = eff_img_engine
@@ -5258,10 +5300,15 @@ class CloneV2Engine:
         storyboard_segments: list[dict[str, Any]] = []
         existing_segs = list(run.get("storyboard_segments") or [])
 
-        seg_specs: list[dict[str, Any]] = []
-        pending_img_jobs: list[dict[str, Any]] = []
+        target_has_gift_flag = target_product_has_freebie(prod)
 
-        for g_idx, grp in enumerate(seg_groups):
+        seg_specs_ordered: list[dict[str, Any] | None] = [None] * len(seg_groups)
+        pending_img_jobs: list[dict[str, Any]] = []
+        layout_done_cnt = 0
+        layout_lock = threading.Lock()
+
+        def _prepare_one_seg_layout(g_idx: int, grp: list[dict[str, Any]]) -> dict[str, Any]:
+            nonlocal layout_done_cnt
             grp_dur_f = sum(float(s["render_duration_sec"]) for s in grp)
             seg_seconds = max(4, min(15, int(round(grp_dur_f))))
             seg_st = float(grp[0].get("start_sec") or 0.0)
@@ -5269,16 +5316,8 @@ class CloneV2Engine:
             grp_has_prod = eff_replace_prod and (
                 any(bool(s.get("product_in_frame", True)) for s in grp) or (not any_run_prod)
             )
-
             clean_layout_jpg = ascii_dir / f"seg{g_idx + 1:02d}_clean_layout.jpg"
             grid_swapped_png = ascii_dir / f"seg{g_idx + 1:02d}_15grid.png"
-
-            if on_progress:
-                pct_layout = int(20 + 18 * ((g_idx + 1) / max(1, len(seg_groups))))
-                on_progress({
-                    "progress": pct_layout,
-                    "phase": f"正在提取第 {g_idx + 1}/{len(seg_groups)} 段原片无字底版（左原图）…",
-                })
 
             if is_dance_mode:
                 build_dance_15pose_layout_sheet(run["video_path"], clean_layout_jpg, start_sec=seg_st, end_sec=seg_ed)
@@ -5301,8 +5340,8 @@ class CloneV2Engine:
                     grp,
                     clean_layout_jpg,
                     product_image_path=(prod_imgs[0] if prod_imgs else ""),
-                    paste_tabletop_product=(strategy == "same_product_keep"),
-                    target_has_freebie=target_product_has_freebie(prod),
+                    paste_tabletop_product=False,
+                    target_has_freebie=target_has_gift_flag,
                 )
                 meta_p = Path(f"{clean_layout_jpg}.meta.json")
                 gn_loaded = 3 if (seg_ed - seg_st) <= 9.5 else 4
@@ -5312,6 +5351,21 @@ class CloneV2Engine:
                     except Exception:
                         pass
                 grid_cols = grid_rows = gn_loaded
+                grid_refs = [str(clean_layout_jpg)]
+                prod_ref_cnt = 0
+                if grp_has_prod and prod_imgs:
+                    max_p_slots = 1 if (has_person_f or has_scene_f) else 2
+                    picked_p = prod_imgs[:max_p_slots]
+                    grid_refs.extend(picked_p)
+                    prod_ref_cnt = len(picked_p)
+                person_ref_idx = 0
+                if has_person_f:
+                    grid_refs.append(str(run["person_image"]))
+                    person_ref_idx = len(grid_refs)
+                scene_ref_idx = 0
+                if has_scene_f:
+                    grid_refs.append(str(run["scene_image"]))
+                    scene_ref_idx = len(grid_refs)
                 grid_prompt = compile_auto_15grid_prompt(
                     grp,
                     prod,
@@ -5320,22 +5374,22 @@ class CloneV2Engine:
                     persona_prompt=str((run.get("asset_registry") or {}).get("persona_prompt") or ""),
                     clean_layout_path=clean_layout_jpg,
                     has_person_ref=has_person_f,
+                    person_ref_idx=person_ref_idx,
+                    has_scene_ref=has_scene_f,
+                    scene_ref_idx=scene_ref_idx,
+                    prod_ref_count=prod_ref_cnt,
                 )
-                grid_refs = [str(clean_layout_jpg)]
-                if grp_has_prod and prod_imgs:
-                    grid_refs.extend(prod_imgs[:2])
-                if has_person_f:
-                    grid_refs.append(str(run["person_image"]))
-                if has_scene_f:
-                    grid_refs.append(str(run["scene_image"]))
 
-            reuse_existing = (
-                (not force_regenerate)
-                and g_idx < len(existing_segs)
-                and grid_swapped_png.is_file()
-                and grid_swapped_png.stat().st_size > 1024
-            )
-            spec = {
+            with layout_lock:
+                layout_done_cnt += 1
+                cur_l_done = layout_done_cnt
+            if on_progress:
+                pct_layout = int(28 + 10 * (cur_l_done / max(1, len(seg_groups))))
+                on_progress({
+                    "progress": pct_layout,
+                    "phase": f"多线程并发提取原片无字底版：已完成 {cur_l_done}/{len(seg_groups)} 段…",
+                })
+            return {
                 "g_idx": g_idx,
                 "grp": grp,
                 "seg_seconds": seg_seconds,
@@ -5348,12 +5402,35 @@ class CloneV2Engine:
                 "grid_prompt": grid_prompt,
                 "grid_refs": grid_refs,
             }
-            seg_specs.append(spec)
+
+        if on_progress:
+            on_progress({
+                "progress": 28,
+                "phase": f"正在以 {min(4, max(1, len(seg_groups)))} 线程并发提取 {len(seg_groups)} 段原片无字底版…",
+            })
+        if len(seg_groups) <= 1:
+            for g_i, g_s in enumerate(seg_groups):
+                seg_specs_ordered[g_i] = _prepare_one_seg_layout(g_i, g_s)
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(seg_groups)), thread_name_prefix="seg-layout") as seg_pool:
+                for sp_res in seg_pool.map(lambda pair: _prepare_one_seg_layout(pair[0], pair[1]), enumerate(seg_groups)):
+                    seg_specs_ordered[int(sp_res["g_idx"])] = sp_res
+
+        seg_specs: list[dict[str, Any]] = [sp for sp in seg_specs_ordered if sp is not None]
+        for spec in seg_specs:
+            g_idx = int(spec["g_idx"])
+            grid_swapped_png = spec["grid_swapped_png"]
+            reuse_existing = (
+                (not force_regenerate)
+                and g_idx < len(existing_segs)
+                and grid_swapped_png.is_file()
+                and grid_swapped_png.stat().st_size > 1024
+            )
             if not reuse_existing:
                 pending_img_jobs.append({
                     "id": f"cmp_seg{g_idx + 1:02d}",
-                    "prompt": grid_prompt,
-                    "refs": grid_refs[:4],
+                    "prompt": spec["grid_prompt"],
+                    "refs": spec["grid_refs"][:5],
                     "out": str(grid_swapped_png),
                 })
 
@@ -5521,6 +5598,36 @@ class CloneV2Engine:
                 "rev": rev_ts,
             })
 
+        if bg_asr_fut is not None:
+            try:
+                raw_cues_d = bg_asr_fut.result(timeout=45.0)
+                for s_d in shots:
+                    st_d = float(s_d.get("start_sec") or 0.0)
+                    ed_d = float(s_d.get("end_sec") or (st_d + float(s_d.get("duration_sec") or 2.0)))
+                    sp_d = sanitize_natural_role_text(self.clone_studio._collect_cues_in_window(raw_cues_d, st_d, ed_d))
+                    s_d["spoken_line"] = sp_d
+                    s_d["raw_ref_spoken"] = sp_d
+                if strategy != "same_product_keep" or str(run.get("custom_script") or "").strip():
+                    saved_cells = [list(s_c.get("compare_cells") or []) for s_c in shots]
+                    shots = self.rewrite_cross_product_shots(
+                        shots,
+                        prod,
+                        script_strategy=strategy,
+                        custom_script=str(run.get("custom_script") or ""),
+                        style_instruction=str(run.get("style_instruction") or ""),
+                        ref_title=Path(str(run.get("orig_video_path") or run["video_path"])).stem,
+                    )
+                    for idx_sc, s_pop in enumerate(shots):
+                        s_pop.pop("_rewritten_titles", None)
+                        if idx_sc < len(saved_cells):
+                            s_pop["compare_cells"] = saved_cells[idx_sc]
+                run["deferred_asr_pending"] = False
+            except Exception:
+                pass
+            finally:
+                if bg_asr_pool is not None:
+                    bg_asr_pool.shutdown(wait=False)
+
         for sh_item in shots:
             c_list = sh_item.get("compare_cells") or []
             if c_list:
@@ -5560,6 +5667,7 @@ class CloneV2Engine:
         replace_product: bool = True,
         trim_start_sec: float = 0.0,
         trim_end_sec: float | None = None,
+        fast_visual_stage: bool = False,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Multi-video, multi-segment parallel comparison grid builder:
@@ -5620,6 +5728,7 @@ class CloneV2Engine:
                 replace_product=replace_product,
                 trim_start_sec=trim_start_sec,
                 trim_end_sec=trim_end_sec,
+                fast_visual_stage=True,
             )
             return v_idx, run_built
 
@@ -5911,25 +6020,49 @@ class CloneV2Engine:
                 )
         else:
             # Lean full single-cell redraw (omit giant 16-cell master PNG to prevent synchronous Cloudflare 524 timeouts)
+            has_person_rc = bool(run.get("person_image") and Path(str(run["person_image"])).is_file())
+            has_scene_rc = bool(run.get("scene_image") and Path(str(run["scene_image"])).is_file())
             refs_cell = [str(orig_cell_p)]
-            refs_cell.extend([p for p in prod_imgs[:2] if Path(p).is_file()])
-            if run.get("person_image") and Path(str(run["person_image"])).is_file():
+            picked_rc_prod = [p for p in prod_imgs[: (1 if (has_person_rc or has_scene_rc) else 2)] if Path(p).is_file()]
+            refs_cell.extend(picked_rc_prod)
+            prod_idx_rc = 2 if picked_rc_prod else 0
+            person_idx_rc = 0
+            if has_person_rc:
                 refs_cell.append(str(run["person_image"]))
+                person_idx_rc = len(refs_cell)
+            scene_idx_rc = 0
+            if has_scene_rc:
+                refs_cell.append(str(run["scene_image"]))
+                scene_idx_rc = len(refs_cell)
 
             hint_extra = f"；用户局部微调要求：{clean_user_hint}" if clean_user_hint else ""
+            prod_swap_clause_rc = (
+                f"仅将第一张图中的旧商品 1:1 原位替换为第 {prod_idx_rc} 张商品参考原图中的实物主体（外观与有无文字100%忠于第 {prod_idx_rc} 张参考原图，严禁额外印字或贴标签）"
+                if prod_idx_rc > 0
+                else "保持手部与桌面道具自然干净"
+            )
+            scene_clause_rc = (
+                f"将环境背景替换为第 {scene_idx_rc} 张背景参考图中的真实空间环境"
+                if scene_idx_rc > 0
+                else f"保留真实清晰环境背景（{scene_ctx}）"
+            )
             if no_face:
                 cell_prompt = (
                     "生成一张 9:16 竖屏单画面（非宫格、无边框、无任何标题字幕水印）的 100% 纯真人实拍微距摄影图：\n"
                     "严格 1:1 像素级复刻第一张原片单帧参考图的俯拍/微距镜头角度、桌面非售卖道具与手部姿态，"
                     "【画面绝对禁止出现任何人物脸部】，"
-                    f"仅将第一张图中的旧商品 1:1 原位替换为第二张商品参考原图中的实物主体（{act_str}；环境：{scene_ctx}{hint_extra}），"
-                    "100%还原第二张商品参考原图的真实几何外形、尺寸比例与颜色材质（若参考原图无文字无标签则保持纯净无字，严禁在商品表面额外印字或贴标签）！"
+                    f"{prod_swap_clause_rc}（{act_str}；{scene_clause_rc}{hint_extra}）！"
                 )
             else:
+                person_clause_rc = (
+                    f"将第一张原片单帧中的人物替换为第 {person_idx_rc} 张人物参考图中的真实人物（100%还原第 {person_idx_rc} 张人物参考图的五官脸型、年龄、发型与穿搭，严禁沿用第一张原片旧人物长相）"
+                    if person_idx_rc > 0
+                    else "100%保留第一张原片单帧参考图中的人物真实五官发型穿搭"
+                )
                 cell_prompt = (
                     "生成一张 9:16 竖屏单画面（非宫格、无边框、无任何标题字幕水印）的 100% 纯真人实拍高清摄影图：\n"
-                    f"严格 1:1 复刻第一张原片单帧参考图的镜头远近（{cell_obj.get('framing') or '原片构图'}）、人物真实五官发型穿搭与真实清晰环境背景（{scene_ctx}），"
-                    f"按原图位置姿态（{act_str}{hint_extra}）仅将第一张图中的旧商品 1:1 原位替换为第二张商品参考原图中的实物主体（外观与有无文字100%忠于第二张参考原图，严禁额外印字），"
+                    f"严格 1:1 复刻第一张原片单帧参考图的镜头远近与身体姿态（{cell_obj.get('framing') or '原片构图'}），{person_clause_rc}，{scene_clause_rc}，"
+                    f"按原图位置姿态（{act_str}{hint_extra}）{prod_swap_clause_rc}，"
                     "严禁出现多余旁人或任何屏幕字幕与编号！"
                 )
 
@@ -7380,6 +7513,30 @@ class CloneV2Engine:
         use_seedance_sitting_take = bool(is_seedance_family and not is_dance_mode and not use_local_kb)
 
         strategy = str(run.get("script_strategy") or "cross_product_rewrite")
+        from concurrent.futures import Future, ThreadPoolExecutor
+
+        # Run deferred ASR + cue alignment concurrently in the background WHILE extracting layouts & generating AI grids!
+        # Zero seconds added to pre-image breakdown latency, and Stage 2 receives complete spoken lines upon load.
+        need_bg_asr = (
+            (not is_dance_mode)
+            and bool(run.get("deferred_asr_pending"))
+            and not any(str(s.get("spoken_line") or "").strip() for s in shots)
+        )
+        bg_asr_pool: ThreadPoolExecutor | None = None
+        bg_asr_fut: Future[list[dict[str, Any]]] | None = None
+        if need_bg_asr:
+            def _extract_cues_bg() -> list[dict[str, Any]]:
+                from .forensics_1to1 import annotate_offscreen_partner_cues
+
+                return annotate_offscreen_partner_cues(
+                    self.clone_studio._align_audio_cues(
+                        str(run["video_path"]),
+                        hotwords=str(prod.get("brand_hotwords") or "")[:64],
+                    )
+                )
+
+            bg_asr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cv2-bg-asr")
+            bg_asr_fut = bg_asr_pool.submit(_extract_cues_bg)
         # CRITICAL: Real video models (WeNew H3 & Doubao Seedance 2.0) support native real-time lip-sync speech
         # matching the on-screen male/female actor's real face & mouth movements and preserving exact reference duration (e.g. 15s)!
         # Only force post-TTS overlay when running local Ken-Burns static frames or when `full_tts_unified` is explicitly configured.
@@ -7621,7 +7778,7 @@ class CloneV2Engine:
                                 grp,
                                 clean_layout_jpg,
                                 product_image_path=(prod_imgs[0] if prod_imgs else ""),
-                                paste_tabletop_product=(strategy == "same_product_keep"),
+                                paste_tabletop_product=False,
                                 target_has_freebie=target_product_has_freebie(prod),
                             )
                             if use_seedance_sitting_take:
@@ -7655,6 +7812,21 @@ class CloneV2Engine:
                                     grid_refs.append(str(run["person_image"]))
                                 grid15_png = work_dir / "ascii_refs" / f"seg{g_idx + 1:02d}_sitting_direct.png"
                             else:
+                                grid_refs = [str(clean_layout_jpg)]
+                                prod_ref_cnt_v = 0
+                                if grp_has_prod and prod_imgs:
+                                    max_pv = 1 if (has_person_f or has_scene_f) else 2
+                                    picked_pv = prod_imgs[:max_pv]
+                                    grid_refs.extend(picked_pv)
+                                    prod_ref_cnt_v = len(picked_pv)
+                                person_ref_idx_v = 0
+                                if has_person_f:
+                                    grid_refs.append(str(run["person_image"]))
+                                    person_ref_idx_v = len(grid_refs)
+                                scene_ref_idx_v = 0
+                                if has_scene_f:
+                                    grid_refs.append(str(run["scene_image"]))
+                                    scene_ref_idx_v = len(grid_refs)
                                 grid15_prompt = compile_auto_15grid_prompt(
                                     grp,
                                     prod,
@@ -7663,20 +7835,17 @@ class CloneV2Engine:
                                     persona_prompt=str((run.get("asset_registry") or {}).get("persona_prompt") or ""),
                                     clean_layout_path=clean_layout_jpg,
                                     has_person_ref=has_person_f,
+                                    person_ref_idx=person_ref_idx_v,
+                                    has_scene_ref=has_scene_f,
+                                    scene_ref_idx=scene_ref_idx_v,
+                                    prod_ref_count=prod_ref_cnt_v,
                                 )
-                                grid_refs = [str(clean_layout_jpg)]
-                                if grp_has_prod and prod_imgs:
-                                    grid_refs.extend(prod_imgs[:2])
-                                if has_person_f:
-                                    grid_refs.append(str(run["person_image"]))
-                                if has_scene_f:
-                                    grid_refs.append(str(run["scene_image"]))
                                 grid15_png = work_dir / "ascii_refs" / f"seg{g_idx + 1:02d}_15grid.png"
                         plan_rec["auto_anchor_png"] = grid15_png
                         pending_anchor_jobs.append({
                             "id": f"auto15_{g_idx + 1:02d}",
                             "prompt": grid15_prompt,
-                            "refs": grid_refs[:4],
+                            "refs": grid_refs[:5],
                             "out": str(grid15_png),
                         })
                     except Exception:

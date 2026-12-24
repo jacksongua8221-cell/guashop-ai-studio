@@ -509,25 +509,31 @@ def _ensure_cover_jpg(
                         head_raw = f_in.read(1024 * 1024)
                     src_bytes_pipe = decrypt_wechat_channels_bytes(head_raw, dec_k)
                 if src_bytes_pipe is not None:
-                    subprocess.run(
-                        [ff_exe, "-y", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-frames:v", "1", "-vf", "scale=240:-2", "-q:v", "4", str(tmp_jpg)],
-                        input=src_bytes_pipe,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        env=_proxy_free_env(),
-                        timeout=10,
-                        creationflags=CREATE_NO_WINDOW,
-                    )
-                else:
-                    for seek_args in (["-ss", "0.12"], []):
+                    try:
                         subprocess.run(
-                            [ff_exe, "-y", "-hide_banner", "-loglevel", "error", *seek_args, "-i", str(local_p), "-frames:v", "1", "-vf", "scale=240:-2", "-q:v", "4", str(tmp_jpg)],
+                            [ff_exe, "-y", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-frames:v", "1", "-vf", "scale=240:-2", "-q:v", "4", str(tmp_jpg)],
+                            input=src_bytes_pipe,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                             env=_proxy_free_env(),
-                            timeout=10,
+                            timeout=8,
                             creationflags=CREATE_NO_WINDOW,
                         )
+                    except (subprocess.SubprocessError, OSError):
+                        pass
+                else:
+                    for seek_args in (["-ss", "0.12"], []):
+                        try:
+                            subprocess.run(
+                                [ff_exe, "-y", "-hide_banner", "-loglevel", "error", *seek_args, "-i", str(local_p), "-frames:v", "1", "-vf", "scale=240:-2", "-q:v", "4", str(tmp_jpg)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                env=_proxy_free_env(),
+                                timeout=8,
+                                creationflags=CREATE_NO_WINDOW,
+                            )
+                        except (subprocess.SubprocessError, OSError):
+                            pass
                         if tmp_jpg.is_file() and tmp_jpg.stat().st_size > 256:
                             break
             elif direct_u.startswith(("http://", "https://")):
@@ -551,7 +557,7 @@ def _ensure_cover_jpg(
                                 stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL,
                                 env=_proxy_free_env(),
-                                timeout=10,
+                                timeout=8,
                                 creationflags=CREATE_NO_WINDOW,
                             )
                     except Exception:
@@ -559,40 +565,43 @@ def _ensure_cover_jpg(
                     finally:
                         sess.close()
                 else:
-                    net_hdrs = ["-user_agent", _STREAM_UA]
+                    net_hdrs = ["-rw_timeout", "5500000", "-user_agent", _STREAM_UA]
                     if ref:
                         net_hdrs.extend(["-headers", f"Referer: {ref}\r\n"])
                     with _FFMPEG_BG_SEM:
                         for seek_args in (["-ss", "0.12"], []):
-                            proc_cov = subprocess.run(
-                                [
-                                    ff_exe,
-                                    "-y",
-                                    "-hide_banner",
-                                    "-loglevel",
-                                    "info",
-                                    "-analyzeduration",
-                                    "800000",
-                                    "-probesize",
-                                    "800000",
-                                    *net_hdrs,
-                                    *seek_args,
-                                    "-i",
-                                    direct_u,
-                                    "-frames:v",
-                                    "1",
-                                    "-vf",
-                                    "scale=240:-2",
-                                    "-q:v",
-                                    "4",
-                                    str(tmp_jpg),
-                                ],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE,
-                                env=_proxy_free_env(),
-                                timeout=12,
-                                creationflags=CREATE_NO_WINDOW,
-                            )
+                            try:
+                                proc_cov = subprocess.run(
+                                    [
+                                        ff_exe,
+                                        "-y",
+                                        "-hide_banner",
+                                        "-loglevel",
+                                        "info",
+                                        "-analyzeduration",
+                                        "800000",
+                                        "-probesize",
+                                        "800000",
+                                        *net_hdrs,
+                                        *seek_args,
+                                        "-i",
+                                        direct_u,
+                                        "-frames:v",
+                                        "1",
+                                        "-vf",
+                                        "scale=240:-2",
+                                        "-q:v",
+                                        "4",
+                                        str(tmp_jpg),
+                                    ],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE,
+                                    env=_proxy_free_env(),
+                                    timeout=8,
+                                    creationflags=CREATE_NO_WINDOW,
+                                )
+                            except (subprocess.SubprocessError, OSError):
+                                break
                             if item_id:
                                 cov_dur = _parse_ffmpeg_stderr_duration(proc_cov.stderr)
                                 if cov_dur > 0.0:

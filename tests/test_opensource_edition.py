@@ -143,6 +143,51 @@ class OpenSourceEditionTests(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_04_v65_multithread_clone_poster_crop_and_multimodal_ref_gateway(self) -> None:
+        """Verify v65 multi-threaded clone pipeline, poster header cropping, and multi-protocol ref-image routing."""
+        from PIL import Image, ImageDraw
+        from guashop_app.config import Store
+        from guashop_app.forensics_1to1 import compile_auto_15grid_prompt, prepare_face_free_product_image
+        from guashop_app.providers import _gemini_v1beta_base, _openai_v1_base, _sanitize_api_key
+        from guashop_app.service import Service
+
+        self.assertEqual(_openai_v1_base("https://sraiapi.com/"), "https://sraiapi.com/v1")
+        self.assertEqual(_gemini_v1beta_base("https://sraiapi.com/v1"), "https://sraiapi.com/v1beta")
+        self.assertEqual(_sanitize_api_key("Bearer  sk-demo123456 "), "sk-demo123456")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Flat top poster banner (0..38%) + textured product photo below (38..100%)
+            poster = Image.new("RGB", (600, 900), (252, 245, 235))
+            dr = ImageDraw.Draw(poster)
+            for y in range(360, 900, 6):
+                for x in range(0, 600, 6):
+                    c = 180 + ((x * 13 + y * 7) % 65)
+                    dr.rectangle([x, y, x + 5, y + 5], fill=(c, 130, 155))
+            poster_p = tdir / "poster_prod.png"
+            poster.save(str(poster_p))
+
+            cleaned_p = Path(prepare_face_free_product_image(poster_p, tdir / "out"))
+            self.assertTrue(cleaned_p.is_file())
+            with Image.open(cleaned_p) as cim:
+                self.assertLess(cim.size[1], 800)
+
+            prompt_txt = compile_auto_15grid_prompt(
+                [{"index": 1, "start_sec": 0.0, "end_sec": 4.0, "duration_sec": 4.0, "coords_10pct": {"faces_count_est": 1, "head_top_y_pct": 18.0}}],
+                {"name": "", "detail_summary": ""},
+                total_duration_sec=8.0,
+                has_person_ref=True,
+                person_ref_idx=3,
+                prod_ref_count=1,
+            )
+            self.assertIn("第3张参考图", prompt_txt)
+            self.assertIn("严禁复用第一张原片底图中的旧人脸", prompt_txt)
+            self.assertNotIn("杯具陈列", prompt_txt)
+
+            svc = Service(Store(tdir / "svc_store"))
+            presets = svc.dispatch_rpc("models_list", {})["presets"]
+            self.assertTrue(any(p.get("id") == "sraiapi-image" for p in presets))
+
 
 if __name__ == "__main__":
     unittest.main()

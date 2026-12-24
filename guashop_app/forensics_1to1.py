@@ -9,10 +9,12 @@ Implements the 4 deterministic 1:1 engineering mechanisms:
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 from pathlib import Path
 import re
+import threading
 from typing import Any
 
 import cv2
@@ -236,19 +238,30 @@ def detect_cuts_and_camera_motions(video_path: str | Path) -> dict[str, Any]:
     fps = float(cap.get(cv2.CAP_PROP_FPS) or info.get("fps") or 30.0)
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or info.get("width") or 1080)
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or info.get("height") or 1920)
+    est_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    stride = 2 if (fps >= 27.5 and est_frames >= 180) else 1
+    eff_fps = fps / float(stride)
 
     diffs: list[float] = [0.0]
     prev_roi: np.ndarray | None = None
     frame_count = 0
+    raw_idx = 0
+    y0_band, y1_band = int(h * 0.26), int(h * 0.72)
 
     while True:
+        if stride > 1 and (raw_idx % stride != 0):
+            if not cap.grab():
+                break
+            raw_idx += 1
+            continue
         ok, fr = cap.read()
         if not ok:
             break
-        # Middle band (26%..72%) excludes top static titles & bottom dynamic subtitles so caption switches never fake a cut!
+        raw_idx += 1
         roi = cv2.resize(
-            cv2.cvtColor(fr[int(h * 0.26) : int(h * 0.72), :], cv2.COLOR_BGR2GRAY),
-            (160, 160),
+            cv2.cvtColor(fr[y0_band:y1_band, :], cv2.COLOR_BGR2GRAY),
+            (128, 128),
+            interpolation=cv2.INTER_AREA,
         ).astype(np.float32)
         if prev_roi is not None:
             diffs.append(float(np.mean(np.abs(roi - prev_roi))))
@@ -256,7 +269,7 @@ def detect_cuts_and_camera_motions(video_path: str | Path) -> dict[str, Any]:
         frame_count += 1
     cap.release()
 
-    total_dur = round(float(info.get("duration") or (frame_count / max(1.0, fps))), 3)
+    total_dur = round(float(info.get("duration") or (raw_idx / max(1.0, fps))), 3)
     if frame_count < 4:
         return {
             "width": w,
@@ -268,7 +281,6 @@ def detect_cuts_and_camera_motions(video_path: str | Path) -> dict[str, Any]:
             "shots": [{"index": 1, "start_sec": 0.0, "end_sec": total_dur, "duration_sec": total_dur, "camera_motion": "固定机位"}],
         }
 
-    # True Hard Cut: sharp single-frame L1 spike >= 36.0 AND >= 2.0x surrounding 3-frame median!
     hard_cuts: list[float] = [0.0]
     n_f = len(diffs)
     for idx in range(3, n_f - 2):
@@ -277,30 +289,31 @@ def detect_cuts_and_camera_motions(video_path: str | Path) -> dict[str, Any]:
             continue
         neighbors = sorted([diffs[idx - 3], diffs[idx - 2], diffs[idx - 1], diffs[idx + 1], diffs[idx + 2]])
         local_med = max(1.5, neighbors[len(neighbors) // 2])
-        t_sec = round(idx / fps, 3)
+        t_sec = round(idx / eff_fps, 3)
         if val >= local_med * 2.0 and (t_sec - hard_cuts[-1]) >= 0.60 and (total_dur - t_sec) >= 0.55:
             hard_cuts.append(t_sec)
 
     bounds = hard_cuts + [total_dur]
     shots: list[dict[str, Any]] = []
+    min_pan_samples = max(3, int(round(6.0 / stride)))
+    tail_win = max(12, int(round(45.0 / stride)))
     for s_i in range(len(bounds) - 1):
         st = bounds[s_i]
         ed = bounds[s_i + 1]
-        f0 = max(1, int(round(st * fps)) + 1)
-        f1 = min(n_f, int(round(ed * fps)) - 1)
+        f0 = max(1, int(round(st * eff_fps)) + 1)
+        f1 = min(n_f, int(round(ed * eff_fps)) - 1)
         seg_diffs = diffs[f0:f1] if f1 > f0 else [0.0]
 
-        # Detect sustained whip-pan / camera move inside this continuous take (consecutive frames with L1 in 16..38)
-        pan_frames = [f0 + k for k, d in enumerate(seg_diffs) if d >= 17.5]
+        pan_frames = [f0 + k for k, d in enumerate(seg_diffs) if d >= (17.5 * stride ** 0.35)]
         cam_motion = "固定机位稳拍（禁数字变焦）"
         pan_window: list[float] | None = None
-        if len(pan_frames) >= 6:
-            p_start = round(pan_frames[0] / fps, 2)
-            p_end = round(pan_frames[-1] / fps, 2)
+        if len(pan_frames) >= min_pan_samples:
+            p_start = round(pan_frames[0] / eff_fps, 2)
+            p_end = round(pan_frames[-1] / eff_fps, 2)
             if p_end - p_start >= 0.25:
                 cam_motion = f"一镜连续平滑摇移过渡（{p_start:.2f}s–{p_end:.2f}s 顺势平移摇镜，不硬切）"
                 pan_window = [p_start, p_end]
-        elif (ed - st) >= 4.5 and np.mean(seg_diffs[-min(45, len(seg_diffs)) :]) >= 3.2:
+        elif (ed - st) >= 4.5 and np.mean(seg_diffs[-min(tail_win, len(seg_diffs)) :]) >= (3.2 * stride ** 0.5):
             cam_motion = "一镜连续平稳缓拉/微推运镜（保持人物连贯同场，不硬切）"
 
         shots.append({
@@ -331,26 +344,34 @@ def pick_sharp_open_eye_frame(
     max_sec: float,
     out_png: Path,
 ) -> tuple[Path, float]:
-    """Sample around `target_sec` (±0.07s / ±0.14s) to avoid blink / motion-blur frames and save pure ASCII PNG."""
+    """Sample around `target_sec` (sorted ascending offsets for a single H.264 GOP forward seek) and save fast lossless PNG."""
     out_png.parent.mkdir(parents=True, exist_ok=True)
     cap = cv2.VideoCapture(str(video_path))
     lo = min(max_sec, max(0.0, min_sec + 0.06))
     hi = max(lo, max_sec - 0.06)
-    offsets = (0.0, -0.07, 0.07, -0.14, 0.14)
+    cand_times = sorted({round(max(lo, min(hi, target_sec + off)), 3) for off in (-0.08, 0.0, 0.08)})
     best_frame: np.ndarray | None = None
     best_score = -1.0
     best_ts = max(lo, min(hi, target_sec))
 
-    for off in offsets:
-        cand_t = max(lo, min(hi, target_sec + off))
-        cap.set(cv2.CAP_PROP_POS_MSEC, cand_t * 1000.0)
+    for idx_c, cand_t in enumerate(cand_times):
+        if idx_c == 0:
+            cap.set(cv2.CAP_PROP_POS_MSEC, cand_t * 1000.0)
+        else:
+            cur_ms = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
+            target_ms = cand_t * 1000.0
+            if 0.0 < (target_ms - cur_ms) <= 220.0:
+                while float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0) + 28.0 < target_ms:
+                    if not cap.grab():
+                        break
+            else:
+                cap.set(cv2.CAP_PROP_POS_MSEC, target_ms)
         ok, fr = cap.read()
         if not ok or fr is None:
             continue
         h, w = fr.shape[:2]
         gray = cv2.cvtColor(fr[int(h * 0.16) : int(h * 0.70), :], cv2.COLOR_BGR2GRAY)
         sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-        # Dark pupil/eyelash contrast in upper-middle portrait band rewards open clear eyes over mid-blink blur
         eye_band = gray[int(gray.shape[0] * 0.12) : int(gray.shape[0] * 0.55), :]
         dark_contrast = float(np.percentile(eye_band, 90) - np.percentile(eye_band, 5))
         score = sharpness + 1.8 * dark_contrast
@@ -361,11 +382,15 @@ def pick_sharp_open_eye_frame(
 
     cap.release()
     if best_frame is None:
-        Image.new("RGB", (1080, 1920), (30, 34, 42)).save(str(out_png), format="PNG")
+        Image.new("RGB", (1080, 1920), (30, 34, 42)).save(str(out_png), format="PNG", compress_level=1)
         return out_png, best_ts
 
-    rgb = cv2.cvtColor(best_frame, cv2.COLOR_BGR2RGB)
-    Image.fromarray(rgb).save(str(out_png), format="PNG")
+    ok_enc, enc_buf = cv2.imencode(".png", best_frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    if ok_enc and enc_buf is not None:
+        enc_buf.tofile(str(out_png))
+    else:
+        rgb = cv2.cvtColor(best_frame, cv2.COLOR_BGR2RGB)
+        Image.fromarray(rgb).save(str(out_png), format="PNG", compress_level=1)
     return out_png, best_ts
 
 
@@ -434,35 +459,56 @@ def measure_frame_10pct_coords(
         }
     h, w = bgr.shape[:2]
 
-    # 1) Detect human face ovals in portrait zone (y: 18%..58%, x: 8%..92%) using tight Asian skin YCrCb + dark hair crown check
-    y0_p, y1_p = int(h * 0.18), int(h * 0.58)
-    x0_p, x1_p = int(w * 0.06), int(w * 0.94)
-    p_roi = bgr[y0_p:y1_p, x0_p:x1_p]
-    ycrcb = cv2.cvtColor(p_roi, cv2.COLOR_BGR2YCrCb)
-    skin = cv2.inRange(ycrcb, (65, 138, 88), (250, 170, 126))
-    skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
-    skin = cv2.morphologyEx(skin, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-
-    cnts, _ = cv2.findContours(skin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # 1) Primary Tier-1 DNN Face Detector: YuNet 5-keypoint ONNX (~2ms, catches small full-body bedroom faces & profile faces!)
     valid_faces: list[tuple[int, int, int, int]] = []
     gray_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    try:
+        from .sticker_engine import _detect_faces_and_landmarks
 
-    for c in cnts:
-        bx, by, bw, bh = cv2.boundingRect(c)
-        fx, fy = x0_p + bx, y0_p + by
-        aspect = bh / max(1.0, float(bw))
-        area_fill = float(cv2.contourArea(c)) / max(1.0, float(bw * bh))
-        if bw < w * 0.075 or bh < h * 0.055 or bw > w * 0.52:
-            continue
-        if fy > int(h * 0.46):
-            continue
-        if not (0.76 <= aspect <= 1.68) or area_fill < 0.60:
-            continue
-        # Verify dark/textured hair crown exists above forehead (rejects coffee crema, hands, wood & foliage!)
-        hair_y0 = max(0, fy - int(0.38 * bh))
-        hair_patch = gray_full[hair_y0:max(hair_y0 + 4, fy + int(0.08 * bh)), fx : min(w, fx + bw)]
-        if hair_patch.size > 0 and float(np.percentile(hair_patch, 25)) < 80.0:
-            valid_faces.append((fx, fy, bw, bh))
+        yn_w = min(540, w)
+        yn_h = max(320, int(round(h * (yn_w / float(w)))))
+        yn_small = cv2.resize(bgr, (yn_w, yn_h), interpolation=cv2.INTER_AREA) if yn_w < w else bgr
+        sx_yn = float(w) / float(yn_w)
+        sy_yn = float(h) / float(yn_h)
+        for fd in _detect_faces_and_landmarks(yn_small):
+            if float(fd.get("score") or 0.0) < 0.52:
+                continue
+            bx_f, by_f, bw_f, bh_f = fd["box"]
+            fx_i = int(round(bx_f * sx_yn))
+            fy_i = int(round(by_f * sy_yn))
+            fw_i = int(round(bw_f * sx_yn))
+            fh_i = int(round(bh_f * sy_yn))
+            if fw_i >= int(w * 0.032) and fh_i >= int(h * 0.022) and fy_i <= int(h * 0.62):
+                valid_faces.append((fx_i, fy_i, fw_i, fh_i))
+    except Exception:
+        valid_faces = []
+
+    if not valid_faces:
+        # Secondary YCrCb skin-contour fallback when YuNet finds no face
+        y0_p, y1_p = int(h * 0.18), int(h * 0.58)
+        x0_p, x1_p = int(w * 0.06), int(w * 0.94)
+        p_roi = bgr[y0_p:y1_p, x0_p:x1_p]
+        ycrcb = cv2.cvtColor(p_roi, cv2.COLOR_BGR2YCrCb)
+        skin = cv2.inRange(ycrcb, (65, 138, 88), (250, 170, 126))
+        skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+        skin = cv2.morphologyEx(skin, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+
+        cnts, _ = cv2.findContours(skin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in cnts:
+            bx, by, bw, bh = cv2.boundingRect(c)
+            fx, fy = x0_p + bx, y0_p + by
+            aspect = bh / max(1.0, float(bw))
+            area_fill = float(cv2.contourArea(c)) / max(1.0, float(bw * bh))
+            if bw < w * 0.075 or bh < h * 0.055 or bw > w * 0.52:
+                continue
+            if fy > int(h * 0.46):
+                continue
+            if not (0.76 <= aspect <= 1.68) or area_fill < 0.60:
+                continue
+            hair_y0 = max(0, fy - int(0.38 * bh))
+            hair_patch = gray_full[hair_y0:max(hair_y0 + 4, fy + int(0.08 * bh)), fx : min(w, fx + bw)]
+            if hair_patch.size > 0 and float(np.percentile(hair_patch, 25)) < 80.0:
+                valid_faces.append((fx, fy, bw, bh))
 
     valid_faces.sort(key=lambda b: b[2] * b[3], reverse=True)
     faces_cnt = min(3, len(valid_faces))
@@ -590,12 +636,8 @@ def render_10pct_grid_image(
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     dr = ImageDraw.Draw(overlay)
 
-    try:
-        font_sm = ImageFont.truetype("C:/Windows/Fonts/consolab.ttf", max(14, w // 52))
-        font_md = ImageFont.truetype("C:/Windows/Fonts/msyhbd.ttc", max(16, w // 44))
-    except Exception:
-        font_sm = ImageFont.load_default()
-        font_md = font_sm
+    font_sm = _get_cached_font("C:/Windows/Fonts/consolab.ttf", max(14, w // 52))
+    font_md = _get_cached_font("C:/Windows/Fonts/msyhbd.ttc", max(16, w // 44))
 
     # Draw 10%..90% grid lines
     for pct in range(10, 100, 10):
@@ -644,14 +686,46 @@ def render_10pct_grid_image(
 
 
 _FORENSIC_OCR_ENGINE: Any = None
+_FORENSIC_OCR_LOCK = threading.Lock()
+_FORENSIC_OCR_TLS = threading.local()
+_PERSISTENT_OCR_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="guashop-ocr")
+_PERSISTENT_VID_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="guashop-vid")
+_CACHED_FONT_MAP: dict[tuple[str, int], Any] = {}
+
+
+def _get_cached_font(path_str: str, size_px: int) -> Any:
+    key = (path_str, int(size_px))
+    hit = _CACHED_FONT_MAP.get(key)
+    if hit is not None:
+        return hit
+    try:
+        f_obj = ImageFont.truetype(path_str, int(size_px))
+    except Exception:
+        f_obj = ImageFont.load_default()
+    _CACHED_FONT_MAP[key] = f_obj
+    return f_obj
 
 
 def _get_forensic_ocr() -> Any:
     global _FORENSIC_OCR_ENGINE
     if _FORENSIC_OCR_ENGINE is None:
-        from rapidocr_onnxruntime import RapidOCR
-        _FORENSIC_OCR_ENGINE = RapidOCR()
+        with _FORENSIC_OCR_LOCK:
+            if _FORENSIC_OCR_ENGINE is None:
+                from rapidocr_onnxruntime import RapidOCR
+
+                _FORENSIC_OCR_ENGINE = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
     return _FORENSIC_OCR_ENGINE
+
+
+def _get_thread_forensic_ocr() -> Any:
+    """Persistent worker-thread RapidOCR instance (`intra_op_num_threads=2` prevents OpenMP CPU thrashing)."""
+    inst = getattr(_FORENSIC_OCR_TLS, "ocr", None)
+    if inst is None:
+        from rapidocr_onnxruntime import RapidOCR
+
+        inst = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+        _FORENSIC_OCR_TLS.ocr = inst
+    return inst
 
 
 def measure_reference_typography_ocr(video_path: str | Path, work_dir: Path) -> dict[str, Any]:
@@ -659,56 +733,79 @@ def measure_reference_typography_ocr(video_path: str | Path, work_dir: Path) -> 
     vp = Path(video_path)
     info = probe_media(vp)
     dur = max(1.0, float(info.get("duration") or 10.0))
-    w = max(1, int(info.get("width") or 1080))
-    h = max(1, int(info.get("height") or 1920))
 
-    sample_times = [round(dur * r, 2) for r in (0.08, 0.30, 0.55, 0.80)]
+    sample_times = [round(dur * r, 2) for r in (0.10, 0.46, 0.80)]
     cap = cv2.VideoCapture(str(vp))
     top_hits: list[dict[str, Any]] = []
     sub_hits: list[dict[str, Any]] = []
     disc_hits: list[dict[str, Any]] = []
     ocr: Any = None
+    sample_bgr: np.ndarray | None = None
 
     for ts in sample_times:
         cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
         ok, fr = cap.read()
         if not ok or fr is None:
             continue
-        # Skip solid-color / blank synthetic frames in <0.2ms without spinning up ONNX Runtime
+        if sample_bgr is None:
+            sample_bgr = fr
         if float(cv2.Laplacian(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()) < 5.0:
             continue
         if ocr is None:
             try:
-                ocr = _get_forensic_ocr()
+                ocr = _get_thread_forensic_ocr()
             except Exception:
                 cap.release()
                 return {"detected": False}
-        res, _ = ocr(fr)
+        fh_cur, fw_cur = fr.shape[:2]
+        if fw_cur > 480:
+            ocr_w = 480
+            ocr_h = max(320, int(round(fh_cur * (480.0 / float(fw_cur)))))
+            fr_ocr = cv2.resize(fr, (ocr_w, ocr_h), interpolation=cv2.INTER_AREA)
+        else:
+            ocr_w, ocr_h = fw_cur, fh_cur
+            fr_ocr = fr
+        top_cut = max(24, int(round(ocr_h * 0.25)))
+        bot_start = min(ocr_h - 24, int(round(ocr_h * 0.62)))
+        gutter_h = 12
+        band_img = np.vstack([
+            fr_ocr[:top_cut, :],
+            np.zeros((gutter_h, ocr_w, 3), dtype=np.uint8),
+            fr_ocr[bot_start:, :],
+        ])
+        res, _ = ocr(band_img)
         for box, txt, score in res or []:
             if float(score or 0.0) < 0.55 or not str(txt or "").strip():
                 continue
             xs = [float(p[0]) for p in box]
-            ys = [float(p[1]) for p in box]
+            ys_raw = [float(p[1]) for p in box]
+            yc_band = 0.5 * (min(ys_raw) + max(ys_raw))
+            if top_cut <= yc_band < (top_cut + gutter_h):
+                continue
+            if yc_band >= (top_cut + gutter_h):
+                y_offset = bot_start - (top_cut + gutter_h)
+                ys = [y + y_offset for y in ys_raw]
+            else:
+                ys = ys_raw
             x0, x1 = min(xs), max(xs)
             y0, y1 = min(ys), max(ys)
-            yc_pct = 100.0 * (0.5 * (y0 + y1)) / h
-            bh_1920 = (y1 - y0) * (1920.0 / h)
+            yc_pct = 100.0 * (0.5 * (y0 + y1)) / ocr_h
+            bh_1920 = (y1 - y0) * (1920.0 / ocr_h)
             txt_s = str(txt).strip()
             cjk_cnt = len(re.findall(r"[\u4e00-\u9fff]", txt_s))
-            xc_pct = 100.0 * (0.5 * (x0 + x1)) / w
+            xc_pct = 100.0 * (0.5 * (x0 + x1)) / ocr_w
             item = {
                 "text": txt_s,
                 "ts": ts,
-                "x0_pct": round(100.0 * x0 / w, 1),
-                "x1_pct": round(100.0 * x1 / w, 1),
+                "x0_pct": round(100.0 * x0 / ocr_w, 1),
+                "x1_pct": round(100.0 * x1 / ocr_w, 1),
                 "xc_pct": round(xc_pct, 1),
-                "y0_pct": round(100.0 * y0 / h, 2),
-                "y1_pct": round(100.0 * y1 / h, 2),
+                "y0_pct": round(100.0 * y0 / ocr_h, 2),
+                "y1_pct": round(100.0 * y1 / ocr_h, 2),
                 "yc_pct": round(yc_pct, 2),
                 "box_h_1920": round(bh_1920, 1),
             }
-            # Persistent top titles sit near top center (`yc <= 21.5%`, centered horizontally, >=2 Chinese chars — never tilted English packaging text like FREEZE-DRIED)
-            if yc_pct <= 21.5 and cjk_cnt >= 2 and 26.0 <= xc_pct <= 74.0 and (x1 - x0) >= w * 0.18:
+            if yc_pct <= 21.5 and cjk_cnt >= 2 and 26.0 <= xc_pct <= 74.0 and (x1 - x0) >= ocr_w * 0.18:
                 top_hits.append(item)
             elif 64.0 <= yc_pct <= 88.0 and cjk_cnt >= 2:
                 sub_hits.append(item)
@@ -744,9 +841,7 @@ def measure_reference_typography_ocr(video_path: str | Path, work_dir: Path) -> 
                 "x1s": [it["x1_pct"]],
             })
 
-    # Keep persistent top title lines appearing in >=2 distinct sampled timestamps + sample foreground & brush-bar colors
-    sample_bgr: np.ndarray | None = None
-    if top_lines:
+    if top_lines and sample_bgr is None:
         cap_c = cv2.VideoCapture(str(vp))
         cap_c.set(cv2.CAP_PROP_POS_MSEC, sample_times[min(1, len(sample_times) - 1)] * 1000.0)
         ok_c, fr_c = cap_c.read()
@@ -851,6 +946,7 @@ def analyze_video_forensics(
     product_name: str = "",
     vision_profile_id: str = "",
     user_mask_path: str = "",
+    skip_remote_vlm: bool = False,
 ) -> dict[str, Any]:
     """Run 3-tier zero-Agent 1:1 forensics on `video_path`:
     - Tier 1: Local OpenCV `0.01s` hard-cut/pan/zoom + face/saliency + RapidOCR typography & color ruler
@@ -863,12 +959,13 @@ def analyze_video_forensics(
     grid_dir.mkdir(parents=True, exist_ok=True)
 
     user_mask_box = extract_user_mask_box_pct(user_mask_path)
-    cut_data = detect_cuts_and_camera_motions(vp)
-    typo = measure_reference_typography_ocr(vp, work_dir)
+    fut_cuts = _PERSISTENT_VID_POOL.submit(detect_cuts_and_camera_motions, vp)
+    fut_typo = _PERSISTENT_OCR_POOL.submit(measure_reference_typography_ocr, vp, work_dir)
+    cut_data = fut_cuts.result()
+    typo = fut_typo.result()
     shots = cut_data["shots"]
 
-    grid_thumbs: list[Image.Image] = []
-    for idx, sh in enumerate(shots):
+    def _extract_and_measure_shot(idx: int, sh: dict[str, Any]) -> tuple[int, Image.Image]:
         st = float(sh["start_sec"])
         ed = float(sh["end_sec"])
         dur_sh = max(0.2, ed - st)
@@ -882,7 +979,7 @@ def analyze_video_forensics(
         start_coords: dict[str, Any] | None = None
         end_coords: dict[str, Any] | None = None
         end_grid_jpg: Path | None = None
-        if has_cam_move and dur_sh >= 2.5:
+        if has_cam_move and dur_sh >= 2.5 and (not skip_remote_vlm):
             st_png = grid_dir / f"shot_{idx + 1:02d}_phase_a.png"
             ed_png = grid_dir / f"shot_{idx + 1:02d}_phase_b.png"
             pick_sharp_open_eye_frame(vp, round(st + 0.20 * dur_sh, 3), min_sec=st, max_sec=ed, out_png=st_png)
@@ -898,8 +995,12 @@ def analyze_video_forensics(
             )
 
         grid_jpg = grid_dir / f"shot_{idx + 1:02d}_grid10.jpg"
-        lbl = f"镜{idx + 1:02d} ({picked_ts:.1f}s) | {st:.2f}–{ed:.2f}s | {coords['shot_scale']}"
-        render_10pct_grid_image(ascii_png, grid_jpg, coords=coords, label=lbl)
+        if not skip_remote_vlm:
+            lbl = f"镜{idx + 1:02d} ({picked_ts:.1f}s) | {st:.2f}–{ed:.2f}s | {coords['shot_scale']}"
+            render_10pct_grid_image(ascii_png, grid_jpg, coords=coords, label=lbl)
+            thumb_src = grid_jpg
+        else:
+            thumb_src = ascii_png
 
         prod_any = bool(coords["product_in_frame"]) or bool(end_coords and end_coords.get("product_in_frame"))
         prod_box_eff = coords["product_box_pct"] or (end_coords.get("product_box_pct") if end_coords else None)
@@ -907,7 +1008,7 @@ def analyze_video_forensics(
 
         sh["picked_frame_sec"] = picked_ts
         sh["ascii_keyframe_path"] = str(ascii_png.resolve())
-        sh["grid10_frame_path"] = str(grid_jpg.resolve())
+        sh["grid10_frame_path"] = str(grid_jpg.resolve()) if grid_jpg.is_file() else str(ascii_png.resolve())
         sh["end_grid10_frame_path"] = str(end_grid_jpg.resolve()) if end_grid_jpg and end_grid_jpg.is_file() else ""
         sh["coords_10pct"] = coords
         sh["start_coords_10pct"] = start_coords
@@ -917,9 +1018,20 @@ def analyze_video_forensics(
         sh["product_box_pct"] = prod_box_eff
         sh["placement"] = str(coords.get("placement") or ("tabletop" if prod_any else "none"))
 
-        # Keep strictly 1 panel per shot in the VLM contact sheet so panel #k always maps 1:1 to Shot k (zero index shift!)
-        with Image.open(str(grid_jpg)) as gim:
-            grid_thumbs.append(gim.convert("RGB").resize((300, 533)))
+        with Image.open(str(thumb_src)) as gim:
+            return idx, gim.convert("RGB").resize((300, 533))
+
+    ordered_thumbs: list[Image.Image | None] = [None] * len(shots)
+    if len(shots) <= 1:
+        for i_s, sh_s in enumerate(shots):
+            _, th_s = _extract_and_measure_shot(i_s, sh_s)
+            ordered_thumbs[i_s] = th_s
+    else:
+        shot_futs = [_PERSISTENT_VID_POOL.submit(_extract_and_measure_shot, i_s, sh_s) for i_s, sh_s in enumerate(shots)]
+        for sf in shot_futs:
+            i_res, th_res = sf.result()
+            ordered_thumbs[i_res] = th_res
+    grid_thumbs: list[Image.Image] = [t for t in ordered_thumbs if t is not None]
 
     def _save_contact_sheet(thumbs_in: list[Image.Image], dst_sheet: Path) -> None:
         if not thumbs_in:
@@ -939,7 +1051,8 @@ def analyze_video_forensics(
 
     # Tier 2: Built-in Multimodal Vision Model reads the 10% calibrated grid sheet directly (zero external Agent!)
     if (
-        not user_mask_box
+        not skip_remote_vlm
+        and not user_mask_box
         and model_hub is not None
         and hasattr(model_hub, "locate_10pct_grid_via_vision")
         and sheet_path.is_file()
@@ -1199,7 +1312,7 @@ def build_clean_notext_layout_sheet(
     out_jpg: Path,
     *,
     product_image_path: str = "",
-    paste_tabletop_product: bool = True,
+    paste_tabletop_product: bool = False,
     target_has_freebie: bool = True,
 ) -> Path:
     """Build an exact N×N (`4x4` = 16-cell for >9.5s, `3x3` = 9-cell for <=9.5s) `1080x1920` (`9:16` overall AND
@@ -1227,11 +1340,11 @@ def build_clean_notext_layout_sheet(
     cell_w = canvas_w // grid_n
     cell_h = canvas_h // grid_n
 
-    ocr: Any = None
+    has_ocr_avail = True
     try:
-        ocr = _get_forensic_ocr()
+        _get_forensic_ocr()
     except Exception:
-        ocr = None
+        has_ocr_avail = False
 
     prod_pil: Image.Image | None = None
     if product_image_path and Path(product_image_path).is_file():
@@ -1241,9 +1354,8 @@ def build_clean_notext_layout_sheet(
         except Exception:
             prod_pil = None
 
-    panels: list[Image.Image] = []
-    cell_meta_rows: list[dict[str, Any]] = []
-
+    raw_cells_stage: list[dict[str, Any]] = []
+    cell_specs_ts: list[tuple[int, float, dict[str, Any], int]] = []
     for cell_i in range(total_cells):
         ts = seg_st + ((cell_i + 0.5) / float(total_cells)) * seg_span
         owner = shots[-1] if shots else {}
@@ -1253,33 +1365,174 @@ def build_clean_notext_layout_sheet(
             if st - 0.08 <= ts <= ed + 0.08:
                 owner = sh
                 break
+        tgt_fidx = max(0, int(round(max(0.0, ts) * max(1.0, fps))))
+        if total_frames > 1:
+            tgt_fidx = min(total_frames - 1, tgt_fidx)
+        cell_specs_ts.append((cell_i, ts, owner, tgt_fidx))
 
-        has_prod = bool(owner.get("product_in_frame", False))
-        pbox = owner.get("product_box_pct") if isinstance(owner.get("product_box_pct"), list) else None
+    # Single-pass ascending H.264 stream scan (`grab()` + `retrieve()` only at target frames, 0 redundant GOP re-seeks!)
+    use_stream_scan = total_frames > 10 and fps > 1.0 and bool(cell_specs_ts)
+    cur_fidx = -1
+    if use_stream_scan:
+        first_fidx = cell_specs_ts[0][3]
+        if first_fidx > 4:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(first_fidx))
+            cur_fidx = int(cap.get(cv2.CAP_PROP_POS_FRAMES) or first_fidx)
+        else:
+            cur_fidx = 0
 
-        cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, ts) * 1000.0)
-        ok, fr = cap.read()
+    for cell_i, ts, owner, tgt_fidx in cell_specs_ts:
+        fr: np.ndarray | None = None
+        ok = False
+        if use_stream_scan and 0 <= cur_fidx <= tgt_fidx and (tgt_fidx - cur_fidx) <= int(max(90, fps * 4.5)):
+            while cur_fidx < tgt_fidx:
+                if not cap.grab():
+                    break
+                cur_fidx += 1
+            ok, fr = cap.read()
+            if ok:
+                cur_fidx += 1
         if not ok or fr is None:
-            if panels:
-                panels.append(panels[-1].copy())
-                if cell_meta_rows:
-                    dup_m = dict(cell_meta_rows[-1])
-                    dup_m["cell_index"] = cell_i + 1
-                    dup_m["ts"] = round(ts, 2)
-                    cell_meta_rows.append(dup_m)
+            cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, ts) * 1000.0)
+            ok, fr = cap.read()
+            if ok:
+                cur_fidx = int(cap.get(cv2.CAP_PROP_POS_FRAMES) or (tgt_fidx + 1))
+        if not ok or fr is None:
+            if raw_cells_stage:
+                prev_st = dict(raw_cells_stage[-1])
+                prev_st["cell_i"] = cell_i
+                prev_st["ts"] = ts
+                prev_st["small_fr"] = prev_st["small_fr"].copy()
+                raw_cells_stage.append(prev_st)
             continue
 
         h, w = fr.shape[:2]
-        small_w = max(270, min(540, (w * 2) // 3))
+        small_w = max(270, min(360, cell_w))
         small_h = max(480, int(round(h * (small_w / float(w)))))
         small_fr = cv2.resize(fr, (small_w, small_h), interpolation=cv2.INTER_AREA)
+        raw_cells_stage.append({
+            "cell_i": cell_i,
+            "ts": ts,
+            "owner": owner,
+            "small_fr": small_fr,
+            "small_w": small_w,
+            "small_h": small_h,
+        })
+    cap.release()
 
-        # Measure live per-cell face/framing distance BEFORE text cleanup so intra-shot camera push-in is captured!
+    if not raw_cells_stage:
+        Image.new("RGB", (canvas_w, canvas_h), (24, 28, 36)).save(str(out_jpg), format="JPEG", quality=92)
+        return out_jpg
+
+    # Parallel 2x2 Guttered Quadrant RapidOCR Batching on Persistent Warm Worker Pool
+    ocr_boxes_by_idx: dict[int, list[tuple[list[list[float]], str, float]]] = {i: [] for i in range(len(raw_cells_stage))}
+    static_corner_wm_rects: list[tuple[float, float, float, float]] = []
+    if has_ocr_avail:
+        gutter = 12
+        ocr_w = 270
+        ocr_h = 480
+        batches: list[list[int]] = [list(range(k, min(len(raw_cells_stage), k + 4))) for k in range(0, len(raw_cells_stage), 4)]
+
+        def _ocr_one_quad(b_indices: list[int]) -> dict[int, list[tuple[list[list[float]], str, float]]]:
+            out_map: dict[int, list[tuple[list[list[float]], str, float]]] = {bi: [] for bi in b_indices}
+            quad_bgr = np.zeros((ocr_h * 2 + gutter, ocr_w * 2 + gutter, 3), dtype=np.uint8)
+            offsets_q: list[tuple[int, int, int, float, float, int, int]] = []
+            any_sharp = False
+            for slot_q, bi in enumerate(b_indices):
+                sfr = raw_cells_stage[bi]["small_fr"]
+                sw_orig = int(raw_cells_stage[bi]["small_w"])
+                sh_orig = int(raw_cells_stage[bi]["small_h"])
+                ofr = sfr if (sw_orig == ocr_w and sh_orig == ocr_h) else cv2.resize(sfr, (ocr_w, ocr_h), interpolation=cv2.INTER_AREA)
+                if float(cv2.Laplacian(cv2.cvtColor(ofr, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()) >= 5.0:
+                    any_sharp = True
+                qr, qc = divmod(slot_q, 2)
+                ox = qc * (ocr_w + gutter)
+                oy = qr * (ocr_h + gutter)
+                quad_bgr[oy : oy + ocr_h, ox : ox + ocr_w] = ofr
+                offsets_q.append((bi, ox, oy, float(sw_orig) / float(ocr_w), float(sh_orig) / float(ocr_h), sw_orig, sh_orig))
+            if not any_sharp:
+                return out_map
+            t_ocr = _get_thread_forensic_ocr()
+            q_res, _ = t_ocr(quad_bgr)
+            for box, txt_raw, sc in q_res or []:
+                if float(sc or 0.0) < 0.34:
+                    continue
+                cx_q = 0.5 * (min(float(pt[0]) for pt in box) + max(float(pt[0]) for pt in box))
+                cy_q = 0.5 * (min(float(pt[1]) for pt in box) + max(float(pt[1]) for pt in box))
+                for bi, ox, oy, sx_b, sy_b, sw_orig, sh_orig in offsets_q:
+                    if ox <= cx_q <= ox + ocr_w and oy <= cy_q <= oy + ocr_h:
+                        local_box = [
+                            [
+                                max(0.0, min(float(sw_orig), (float(pt[0]) - ox) * sx_b)),
+                                max(0.0, min(float(sh_orig), (float(pt[1]) - oy) * sy_b)),
+                            ]
+                            for pt in box
+                        ]
+                        out_map[bi].append((local_box, str(txt_raw or ""), float(sc or 0.0)))
+                        break
+            return out_map
+
+        q_futs = [_PERSISTENT_OCR_POOL.submit(_ocr_one_quad, b_idx_list) for b_idx_list in batches]
+        for q_f in q_futs:
+            ocr_boxes_by_idx.update(q_f.result())
+
+        # Propagate fixed corner watermarks ("内容由AI生成", "抖音", "AI生成") detected in ANY cell across ALL cells
+        # so bright white curtain backgrounds never leave faint corner watermark text un-erased!
+        for st_k, det_list in ocr_boxes_by_idx.items():
+            sw_k = float(raw_cells_stage[st_k]["small_w"])
+            sh_k = float(raw_cells_stage[st_k]["small_h"])
+            for box_k, txt_k, _sc_k in det_list:
+                tl_k = str(txt_k or "").strip().lower()
+                xs_k = [float(p[0]) / sw_k for p in box_k]
+                ys_k = [float(p[1]) / sh_k for p in box_k]
+                x0_r, x1_r = min(xs_k), max(xs_k)
+                y0_r, y1_r = min(ys_k), max(ys_k)
+                yc_r = 0.5 * (y0_r + y1_r)
+                xc_r = 0.5 * (x0_r + x1_r)
+                is_corner_zone = (yc_r <= 0.09 or yc_r >= 0.91) and (xc_r <= 0.28 or xc_r >= 0.68)
+                if is_corner_zone and any(w in tl_k for w in ("ai", "生成", "内容", "抖音", "快手", "视频号", "小红书", "即梦", "可灵")):
+                    if xc_r >= 0.68 and yc_r <= 0.09:
+                        static_corner_wm_rects.append((min(x0_r, 0.68), max(0.0, y0_r - 0.008), max(x1_r, 0.985), min(0.075, y1_r + 0.010)))
+                    else:
+                        static_corner_wm_rects.append((max(0.0, x0_r - 0.02), max(0.0, y0_r - 0.008), min(1.0, x1_r + 0.02), min(1.0, y1_r + 0.010)))
+
+    panels: list[Image.Image] = []
+    cell_meta_rows: list[dict[str, Any]] = []
+
+    for st_idx, item_st in enumerate(raw_cells_stage):
+        cell_i = int(item_st["cell_i"])
+        ts = float(item_st["ts"])
+        owner = item_st["owner"]
+        small_fr = item_st["small_fr"]
+        small_w = int(item_st["small_w"])
+        small_h = int(item_st["small_h"])
+        has_prod = bool(owner.get("product_in_frame", False))
+        pbox = owner.get("product_box_pct") if isinstance(owner.get("product_box_pct"), list) else None
+
         owner_no_face = _is_no_face_closeup_shot(owner)
         cell_no_face = owner_no_face
         cell_ht: float | None = None
         cell_framing = "桌面/手部微距特写（无人物脸部）" if owner_no_face else "单人中景"
-        if not owner_no_face:
+        best_fh_pct = 0.0
+        best_fy_pct: float | None = None
+        best_fx_pct = 50.0
+        try:
+            from .sticker_engine import _detect_faces_and_landmarks as _yn_cell_detect
+
+            for fd_c in _yn_cell_detect(small_fr):
+                if float(fd_c.get("score") or 0.0) < 0.52:
+                    continue
+                bx_c, by_c, bw_c, bh_c = fd_c["box"]
+                if bw_c < small_w * 0.032 or bh_c < small_h * 0.022 or by_c > small_h * 0.64:
+                    continue
+                fh_p = 100.0 * float(bh_c) / small_h
+                if fh_p > best_fh_pct:
+                    best_fh_pct = fh_p
+                    best_fy_pct = round(max(8.0, 100.0 * (float(by_c) - 0.22 * float(bh_c)) / small_h), 1)
+                    best_fx_pct = round(100.0 * (float(bx_c) + 0.5 * float(bw_c)) / small_w, 1)
+        except Exception:
+            pass
+        if best_fy_pct is None and not owner_no_face:
             y0_p, y1_p = int(small_h * 0.14), int(small_h * 0.58)
             x0_p, x1_p = int(small_w * 0.06), int(small_w * 0.94)
             ycrcb = cv2.cvtColor(small_fr[y0_p:y1_p, x0_p:x1_p], cv2.COLOR_BGR2YCrCb)
@@ -1287,9 +1540,6 @@ def build_clean_notext_layout_sheet(
             sk = cv2.morphologyEx(sk, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
             sk = cv2.morphologyEx(sk, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
             cnts_c, _ = cv2.findContours(sk, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            best_fh_pct = 0.0
-            best_fy_pct: float | None = None
-            best_fx_pct = 50.0
             for c_blob in cnts_c:
                 bx, by, bw, bh = cv2.boundingRect(c_blob)
                 asp = bh / max(1.0, float(bw))
@@ -1303,32 +1553,41 @@ def build_clean_notext_layout_sheet(
                     best_fh_pct = fh_p
                     best_fy_pct = round(max(12.0, 100.0 * (y0_p + by - 0.22 * bh) / small_h), 1)
                     best_fx_pct = round(100.0 * (x0_p + bx + 0.5 * bw) / small_w, 1)
-            c10_o = owner.get("coords_10pct") or {}
-            if best_fy_pct is None or best_fy_pct >= 50.0:
-                # Intra-shot sub-cut to hands/tabletop object (zero face in upper 0%..49% of frame, e.g. 14.5s unboxing cut)
-                cell_no_face = True
-                cell_ht = None
-                cell_framing = "桌面/手部微距特写（无人物脸部）"
+        c10_o = owner.get("coords_10pct") or {}
+        if best_fy_pct is None or best_fy_pct >= 60.0:
+            cell_no_face = True
+            cell_ht = None
+            cell_framing = "局部手部与实物微距特写（无人物脸部）"
+        else:
+            cell_no_face = False
+            cell_ht = best_fy_pct or c10_o.get("head_top_y_pct") or 20.0
+            if best_fh_pct > 0 and best_fh_pct <= 10.8:
+                cell_framing = "全景/远景实景互动（完整保留原格房间环境纵深、人物全身或大半身姿态与前景空间，严禁放大成半身特写）"
+            elif best_fx_pct >= 66.0:
+                cell_framing = "中远景右侧站立/互动（人物位于单格右侧，完整呈现左侧实景空间与目标商品）"
+            elif best_fx_pct <= 34.0:
+                cell_framing = "中远景左侧站立/互动（人物位于单格左侧，完整呈现右侧实景空间与目标商品）"
+            elif best_fh_pct >= 17.5:
+                cell_framing = "中近景实景互动（保留原格真实背景与前景实物空间位置）"
             else:
-                cell_ht = best_fy_pct or c10_o.get("head_top_y_pct") or 20.0
-                if best_fh_pct > 0 and best_fh_pct <= 10.8:
-                    cell_framing = "全景/膝上大半身远景（完整保留顶部环境遮阳棚/背景、人物下半身裤装与前景圆桌）"
-                elif best_fx_pct >= 66.0:
-                    cell_framing = "近景推品特写（人物位于画面右侧，双手将商品推近至画面左前景大特写）"
-                elif best_fh_pct >= 17.5:
-                    cell_framing = "中近景桌前互动（保留前景桌面商品与杯具陈列）"
-                else:
-                    cell_framing = "桌后半身中景（保留顶部真实环境背景与前景桌面商品杯具陈列）"
+                cell_framing = "中景实景互动（保留原格顶部真实环境背景、人物身体动作与前景实物空间位置）"
 
-        # Tight polygon + top-banner plate RapidOCR inpainting: erase 0..25.5% top titles (incl. yellow/pink bars),
-        # 58.5..100% bottom subtitles, platform/shop floating watermarks, and old competitor brand words!
         mask = np.zeros((small_h, small_w), dtype=np.uint8)
         has_mask_pixels = False
         has_top_banner_mask = False
-        if ocr is not None and float(cv2.Laplacian(cv2.cvtColor(small_fr, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()) >= 5.0:
-            res, _ = ocr(small_fr)
+        for rx0_s, ry0_s, rx1_s, ry1_s in static_corner_wm_rects:
+            cv2.rectangle(
+                mask,
+                (int(round(rx0_s * small_w)), int(round(ry0_s * small_h))),
+                (int(round(rx1_s * small_w)), int(round(ry1_s * small_h))),
+                255,
+                -1,
+            )
+            has_mask_pixels = True
+        res = ocr_boxes_by_idx.get(st_idx) or []
+        if res:
             hsv_small: np.ndarray | None = None
-            for box, txt_raw, sc in res or []:
+            for box, txt_raw, sc in res:
                 if float(sc or 0.0) < 0.38:
                     continue
                 ys_b = [float(pt[1]) for pt in box]
@@ -1451,7 +1710,6 @@ def build_clean_notext_layout_sheet(
             "head_top_y_pct": cell_ht,
             "framing": cell_framing,
         })
-    cap.release()
 
     if not panels:
         Image.new("RGB", (canvas_w, canvas_h), (24, 28, 36)).save(str(out_jpg), format="JPEG", quality=92)
@@ -1511,6 +1769,10 @@ def compile_auto_15grid_prompt(
     persona_prompt: str = "",
     clean_layout_path: str | Path | None = None,
     has_person_ref: bool = False,
+    person_ref_idx: int = 0,
+    has_scene_ref: bool = False,
+    scene_ref_idx: int = 0,
+    prod_ref_count: int = 1,
 ) -> str:
     """Compile a true cell-by-cell 1:1 N×N (`4x4` 16-cell or `3x3` 9-cell, every cell true 9:16!) storyboard prompt
     locking `<Image 1>` (real clean frame layout) & `<Image 2>` (new product), preserving camera distance progression,
@@ -1592,55 +1854,86 @@ def compile_auto_15grid_prompt(
         subj = _sanitize_vlm_subject_for_target_product(raw_subj, product_name="目标商品", no_face=no_face)
         scene_ctx = _sanitize_scene_or_action_old_brands(raw_scene, product_name="目标商品")
         act = _sanitize_scene_or_action_old_brands(raw_act, product_name="目标商品")
-        live_framing = str(cm_row.get("framing") or c10.get("shot_scale") or ("桌面/手部微距特写" if no_face else "单人半身中景"))
-        ctx_clause = f"环境与保留道具：{scene_ctx}；" if scene_ctx else ""
+        live_framing = str(cm_row.get("framing") or c10.get("shot_scale") or ("局部手部与实物微距特写" if no_face else "单人中景"))
+        ctx_clause = f"环境与保留陈设：{scene_ctx}；" if scene_ctx else ""
 
-        p_in = bool(owner.get("product_in_frame", True))
+        vlm_verified_flag = bool(owner.get("vlm_verified", False))
+        p_in = bool(owner.get("product_in_frame", True)) if vlm_verified_flag else (prod_ref_count >= 1 or bool(owner.get("product_in_frame", True)))
         p_end_only = bool(owner.get("product_reveal_at_end_only", False))
-        cell_has_prod = p_in and (not p_end_only or rel_ratio >= 0.58)
+        cell_has_prod = (prod_ref_count >= 1) and p_in and (not p_end_only or rel_ratio >= 0.58)
 
         if no_face:
             cell_lines.append(
-                f"- 第{cell_i + 1:02d}格（{t_mid:.1f}s，严格1:1像素级对齐第一张底图第{cell_i + 1:02d}格的俯拍/微距机位与全部桌面非售卖道具）："
-                f"【纯桌面/手部微距特写格 · 严禁画入任何人物脸部】{ctx_clause}{act}；"
-                "保留原格桌面背景、纸张/器皿等非售卖道具与手部握持姿态不变，仅将原格中的旧商品1:1原位替换为第二张商品参考原图中的实物主体（严格复刻参考原图真实几何形状、比例与材质颜色；若商品参考原图表面无字则严禁额外印字或贴标签）"
+                f"- 第{cell_i + 1:02d}格（{t_mid:.1f}s，严格1:1像素级对齐第一张底图同格的俯拍/微距机位与原格环境光线）："
+                f"【纯局部手部与实物微距特写格 · 严禁画入任何人物脸部】{ctx_clause}"
+                "保留第一张底图同格的手部触摸/捏握动作角度与背景不变，仅将原格中的售卖实物1:1原位替换为第二张商品参考原图中的实物主体（严格复刻参考原图真实花色图案、几何材质与颜色；严禁凭空添加原图不存在的杯具杂物或文字贴标）"
             )
             continue
 
         ht = max(14.0, float(cm_row.get("head_top_y_pct") or c10.get("head_top_y_pct") or 20.0))
-        person_lock = "单人独立出镜（严禁多画老人或旁人）" if faces_n <= 1 else f"{faces_n}人同框"
+        person_lock = "单人独立出镜（严禁多画旁人）" if faces_n <= 1 else f"{faces_n}人同框"
         if cell_has_prod:
             prod_rule = (
-                f"按第一张底图第{cell_i + 1:02d}格原商品所在的真实手持/桌面摆放位置与数量布局，"
-                "将原格旧商品1:1原位替换为第二张商品参考原图中的实物主体（100%忠实复刻商品参考原图的真实外形、尺寸比例与表面外观；若商品参考原图无文字无标签则保持纯净无字，严禁在商品表面印制任何原图不存在的文字或品牌贴纸）"
+                "保持第一张底图同格的房间家具与空间透视完全不变，将该格画面内的售卖实物（如床品/手持物/陈列品）1:1原位替换为第二张商品参考原图中的实物主体（100%忠实复刻商品参考原图的真实外形、花色图案与材质颜色，严禁添加杯具等无关道具或额外贴标）"
             )
+        elif prod_ref_count <= 0:
+            prod_rule = "保留第一张底图同格的全部环境与物品原貌"
         else:
             prod_rule = "【本格无商品入画】纯人物取景，商品在画框外，严禁出现商品！"
 
+        if has_person_ref and person_ref_idx >= 2:
+            person_cell_clause = (
+                f"人物身体远近比例与动作姿态（站立/俯身/躺卧/坐姿与手部动作）严格1:1复刻第一张底图同格（严禁改成正面站立半身自拍照！），"
+                f"仅将人物的脸型五官、标志性发型长度与上衣穿搭替换为第{person_ref_idx}张人物参考图中的人物本人（严禁沿用第一张底图的旧人脸与旧长发）"
+            )
+        else:
+            person_cell_clause = f"人物：{subj}"
+
+        scene_cell_clause = (
+            f"背景空间严格对齐第{scene_ref_idx}张场景参考图；"
+            if (has_scene_ref and scene_ref_idx >= 2)
+            else ctx_clause
+        )
+
         cell_lines.append(
-            f"- 第{cell_i + 1:02d}格（{t_mid:.1f}s，严格1:1对齐第一张底图第{cell_i + 1:02d}格的镜头远近与全身/半身比例）："
-            f"{live_framing}，{person_lock}，人物头顶位于单格画高 {ht:.0f}%，{ctx_clause}人物：{subj}，动作按底图同格姿态还原（{act}）；{prod_rule}"
+            f"- 第{cell_i + 1:02d}格（{t_mid:.1f}s）："
+            f"{live_framing}，{person_lock}，头顶位于单格画高约 {ht:.0f}%，{scene_cell_clause}{person_cell_clause}；{prod_rule}"
         )
 
     keep_orig_person = (clone_submode in {"cross_product", "cross_category", "object_swap"}) and (not has_person_ref)
-    person_global_rule = (
-        "【100% 锁死原片真实人物与场景】严格1:1复刻第一张原片宫格底图中出镜人物的真实性别、年龄、五官骨相、发型、全套上下身穿搭以及真实实景环境与桌面非售卖道具（100%原样保留，保持原片真实景深与光线，严禁虚构无关背景或换人换装）！"
-        if keep_orig_person
-        else f"出镜人物设定：{persona_prompt or '自然真实中国带货博主'}，全{total_cells}格人物骨相穿搭与第一张底图机位景别远近严格一致！"
-    )
+    if has_person_ref and person_ref_idx >= 2:
+        scene_note = (
+            f"全部{total_cells}格的背景空间、墙面、家具与光影氛围严格对齐第{scene_ref_idx}张场景参考图！"
+            if (has_scene_ref and scene_ref_idx >= 2)
+            else "完整保留第一张底图每一格原本的房间门窗、床架家具、空间纵深与自然光线氛围（严禁凭空添加茶杯、餐桌等原片不存在的杂物）！"
+        )
+        person_global_rule = (
+            f"【原位保留底图全身景别姿态 + 100% 锁死第{person_ref_idx}张参考图人物五官短发/发型与穿搭】"
+            f"每一格的人物镜头远近（全景/中景/躺卧/侧身）与身体四肢动作必须 100% 贴合第一张底图对应格（绝对禁止把远景铺床或躺卧格画成第{person_ref_idx}张参考图的正面半身站立自拍姿态！）；"
+            f"同时全{total_cells}格所有露脸格的人物脸型五官、发型长度发色与穿搭必须 100% 一致复刻第{person_ref_idx}张参考图中的人物本人（严禁复用第一张原片底图中的旧人脸与旧发型！）！"
+            + scene_note
+        )
+    elif keep_orig_person:
+        person_global_rule = (
+            "【100% 锁死原片真实人物与场景】严格1:1复刻第一张原片宫格底图中出镜人物的真实性别、年龄、五官骨相、发型、全套上下身穿搭以及真实实景环境与非售卖陈设（100%原样保留，保持原片真实景深与光线，严禁虚构无关背景或换人换装）！"
+        )
+    else:
+        person_global_rule = (
+            f"出镜人物设定：{persona_prompt or '自然真实中国带货博主'}，全{total_cells}格人物骨相穿搭与第一张底图机位景别远近严格一致！"
+        )
 
     raw_prompt = (
-        f"生成一张 9:16 竖屏 {grid_n}列×{grid_n}行 共{total_cells}宫格（从左到右、从上到下编号第01至第{total_cells:02d}格，每单格均为完整9:16竖屏比例，无外白边、极细1px深色分格线）"
-        "的 100% 纯真人实拍高清摄影分镜图（真实手机/实景光学质感，零胶片噪点、零插画油画感）。\n"
-        "【1:1 像素级画面复刻五大铁律（最高优先级）】\n"
-        f"1. 逐格机位与远近景别 1:1 锁死：第一张参考图即为原视频抽取的 {grid_n}×{grid_n} 共{total_cells}格完整9:16真实画面底图！你生成的第01～{total_cells:02d}格必须在镜头远近、构图角度、手部动作与环境道具上与第一张底图第01～{total_cells:02d}格逐格 1:1 严格一致！严禁擅自推近裁切景别，也严禁把连续动作格画成一模一样的静态画面！\n"
-        "2. 有人/无人硬隔离：第一张底图中没有拍到人脸的桌面/手部微距格，生成格绝对禁止出现任何人物脸部！单人出镜格绝对禁止凭空多画旁人！\n"
-        f"3. 人物与全套环境道具守恒：{person_global_rule}\n"
-        "4. 仅做旧品 / 新品 1:1 视觉原图替换（严禁脑补印字）：保持原底图中的桌面、纸本、器皿、托盘等非售卖环境道具不变，仅将原底图中的旧售卖商品 1:1 原位替换为第二张（及第三张若有）商品参考原图中的实物主体，100%还原商品参考原图的真实几何外形、细长或方圆比例、材质颜色与表面原貌；若商品参考原图表面没有文字或贴标，生成画面中的商品表面也必须保持100%干净无字，绝对禁止在商品表面印制任何参考原图不存在的汉字、品牌名或黑底标签贴纸"
+        f"以第一张参考图（原视频 {grid_n}列×{grid_n}行 共{total_cells}宫格 9:16 竖屏真实分镜拼图）为像素级原位构图底板，"
+        f"生成一张相同 {grid_n}×{grid_n} 共{total_cells}宫格的 9:16 竖屏 100% 纯真人实拍高清摄影分镜图（每单格均为完整9:16竖屏比例，无外白边、极细1px深色分格线，严禁在任何格子角落印制 01/02/03/04 等数字序号！真实光学摄影质感，零胶片噪点、零插画油画感）。\n"
+        "【1:1 像素级原位复刻五大铁律（最高优先级）】\n"
+        f"1. 逐格机位远近与身体动作 1:1 原位锁死：你生成的全部 {total_cells} 格必须在镜头远近（全景房间/中景互动/局部手部微距）、空间透视、手部与身体动作（铺展、抚摸、捏握、躺卧舒展、整理、盖被等）上与第一张底图对应格逐格 1:1 严格重合！严禁擅自推近放大成半身自拍特写，严禁把多格不同动作画成重复静态站姿！\n"
+        "2. 有人/无人硬隔离：第一张底图中只拍到手部与实物的局部特写格，生成格必须保持纯手部与实物特写，绝对禁止画入任何人物脸部！单人出镜格绝对禁止凭空多画旁人！\n"
+        f"3. 人物身份替换与实景环境守恒：{person_global_rule}\n"
+        "4. 仅做旧品 / 新品 1:1 视觉原图替换（严禁脑补印字、海报文案或无关道具）：保持第一张底图原本的房间环境与家具结构不变，仅将画面中的售卖商品实物 1:1 原位替换为第二张（及第三张若有）商品参考原图中的真实商品实物本体，100%还原商品参考原图的真实花色图案、材质颜色与外观细节；绝对禁止将商品海报周边的宣传标语或图标画进房间，也绝对禁止凭空添加原底图不存在的杯具、桌椅或黑底标签贴纸"
         + ("（本品无额外赠品：若原底图出现旧品牌赠品礼盒，必须将该旧礼盒清除或原位替换为第二张参考原图商品主体）" if not prod_has_gift else "")
         + "。\n"
-        "5. 画面零字幕零伪字铁律：除第二张商品参考原图自身本就印有的图案外，所有宫格画面内（含商品表面、桌面背景、墙面器皿）严禁出现任何顶部标题、底部字幕、数字编号、水印或凭空捏造的汉字贴标！\n"
-        f"【第 01～{total_cells:02d} 格逐格 1:1 复刻指令】\n"
+        "5. 画面零序号零字幕铁律：所有宫格角落与画面内严禁出现 01/02/03 等格子编号、顶部标题、底部字幕、平台水印或伪造汉字！\n"
+        f"【逐格原位复刻对齐说明（严禁将序号文字画入画面）】\n"
         + "\n".join(cell_lines)
     )
     cleaned, _ = sanitize_empty_buzzwords(raw_prompt)
@@ -1964,7 +2257,7 @@ def prepare_face_free_product_image(image_path: str | Path, out_dir: Path) -> st
         st = src.stat()
         import hashlib as _hl
 
-        sig = _hl.sha1(f"ffprod_v1|{src}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:12]
+        sig = _hl.sha1(f"ffprod_v2|{src}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:12]
         out_dir.mkdir(parents=True, exist_ok=True)
         cached_clean = out_dir / f"clean_prod_{sig}.png"
         cached_pass = out_dir / f"clean_prod_{sig}.ok"
@@ -1980,40 +2273,72 @@ def prepare_face_free_product_image(image_path: str | Path, out_dir: Path) -> st
         if h < 96 or w < 96:
             return str(src)
 
+        # 1) Strip flat e-commerce poster graphic header banner (e.g. top 25%..42% solid cream/white ad copy header above real product photo!)
+        poster_cut_y = 0
+        if (float(h) / max(1.0, float(w))) >= 1.25 and h >= 500:
+            top_h_chk = int(h * 0.40)
+            top_band = bgr[int(h * 0.08) : top_h_chk, :]
+            quant = (top_band // 16).astype(np.int32)
+            flat_keys = quant[:, :, 0] * 256 + quant[:, :, 1] * 16 + quant[:, :, 2]
+            vals_q, cnts_q = np.unique(flat_keys, return_counts=True)
+            dom_idx = int(np.argmax(cnts_q))
+            dom_ratio_top = float(cnts_q[dom_idx]) / max(1.0, float(flat_keys.size))
+            dom_key = int(vals_q[dom_idx])
+            bot_band = bgr[int(h * 0.50) : int(h * 0.94), :]
+            bot_q = (bot_band // 16).astype(np.int32)
+            bot_keys = bot_q[:, :, 0] * 256 + bot_q[:, :, 1] * 16 + bot_q[:, :, 2]
+            dom_ratio_bot = float(np.count_nonzero(bot_keys == dom_key)) / max(1.0, float(bot_keys.size))
+            if dom_ratio_top >= 0.52 and dom_ratio_bot <= 0.25:
+                full_q = (bgr[: int(h * 0.48), :] // 16).astype(np.int32)
+                full_keys = full_q[:, :, 0] * 256 + full_q[:, :, 1] * 16 + full_q[:, :, 2]
+                row_dom_ratios = np.mean(np.abs(full_keys - dom_key) <= 1, axis=1)
+                for r_y in range(int(h * 0.45), int(h * 0.16), -1):
+                    if float(np.mean(row_dom_ratios[max(0, r_y - 8) : r_y + 1])) >= 0.50:
+                        poster_cut_y = min(int(h * 0.44), r_y + 4)
+                        break
+
+        work_bgr = bgr[poster_cut_y:h, :] if (poster_cut_y >= int(h * 0.18) and (h - poster_cut_y) >= int(h * 0.52)) else bgr
+        wh, ww = work_bgr.shape[:2]
+
         face_boxes: list[tuple[int, int, int, int]] = []
         cascade = _get_haar_face_cascade()
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        gray = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2GRAY)
         if cascade and hasattr(cascade, "detectMultiScale"):
             dets = cascade.detectMultiScale(
                 gray,
                 scaleFactor=1.12,
                 minNeighbors=5,
-                minSize=(max(28, int(w * 0.09)), max(28, int(h * 0.09))),
+                minSize=(max(28, int(ww * 0.09)), max(28, int(wh * 0.09))),
             )
             for fx, fy, fw, fh in dets if dets is not None and len(dets) else []:
-                if fy < int(h * 0.62) and fw <= int(w * 0.68):
+                if fy < int(wh * 0.62) and fw <= int(ww * 0.68):
                     face_boxes.append((int(fx), int(fy), int(fw), int(fh)))
 
-        if not face_boxes:
+        if not face_boxes and work_bgr is bgr:
             cached_pass.write_text("clean", encoding="utf-8")
             return str(src)
 
-        # Crop safely below the lowest detected upper-half human face (or keep the largest face-free quadrant >= 38% height)
-        max_face_bottom = max(fy + fh for (_, fy, _, fh) in face_boxes)
-        cut_y = min(int(h * 0.58), max_face_bottom + max(8, int(h * 0.03)))
-        if (h - cut_y) >= int(h * 0.36):
-            cropped_bgr = bgr[cut_y:h, :]
+        if face_boxes:
+            max_face_bottom = max(fy + fh for (_, fy, _, fh) in face_boxes)
+            cut_y = min(int(wh * 0.58), max_face_bottom + max(8, int(wh * 0.03)))
+            if (wh - cut_y) >= int(wh * 0.36):
+                cropped_bgr = work_bgr[cut_y:wh, :]
+            else:
+                cropped_bgr = work_bgr.copy()
+                blurred = cv2.GaussianBlur(cropped_bgr, (61, 61), 0)
+                for fx, fy, fw, fh in face_boxes:
+                    pad_w, pad_h = int(fw * 0.18), int(fh * 0.25)
+                    x0, x1 = max(0, fx - pad_w), min(ww, fx + fw + pad_w)
+                    y0, y1 = max(0, fy - pad_h), min(wh, fy + fh + pad_h)
+                    cropped_bgr[y0:y1, x0:x1] = blurred[y0:y1, x0:x1]
         else:
-            # Face sits on one side while product sits on the other: mask/blur only the detected face oval cleanly
-            cropped_bgr = bgr.copy()
-            blurred = cv2.GaussianBlur(cropped_bgr, (61, 61), 0)
-            for fx, fy, fw, fh in face_boxes:
-                pad_w, pad_h = int(fw * 0.18), int(fh * 0.25)
-                x0, x1 = max(0, fx - pad_w), min(w, fx + fw + pad_w)
-                y0, y1 = max(0, fy - pad_h), min(h, fy + fh + pad_h)
-                cropped_bgr[y0:y1, x0:x1] = blurred[y0:y1, x0:x1]
+            cropped_bgr = work_bgr
 
-        Image.fromarray(cv2.cvtColor(cropped_bgr, cv2.COLOR_BGR2RGB)).save(str(cached_clean), format="PNG")
+        ok_p, p_buf = cv2.imencode(".png", cropped_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        if ok_p and p_buf is not None:
+            p_buf.tofile(str(cached_clean))
+        else:
+            Image.fromarray(cv2.cvtColor(cropped_bgr, cv2.COLOR_BGR2RGB)).save(str(cached_clean), format="PNG", compress_level=1)
         return str(cached_clean.resolve())
     except Exception:
         return str(src)

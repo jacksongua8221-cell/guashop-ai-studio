@@ -88,8 +88,6 @@ def _force_show_window_win32(win: QWidget) -> None:
     if os.name != "nt" or os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
         return
     try:
-        import ctypes
-
         hwnd = int(win.winId())
         ctypes.windll.user32.ShowWindow(hwnd, 1)  # SW_SHOWNORMAL
         ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE

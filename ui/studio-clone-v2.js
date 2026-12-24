@@ -686,6 +686,13 @@
       cur = "auto";
       cv2State.imageModelChoice = "auto";
     }
+    if (bootOk && cur.startsWith("profile:")) {
+      const wantPid = cur.slice(8).trim();
+      if (!imgProfiles.some((p) => p && p.id === wantPid)) {
+        cur = "auto";
+        cv2State.imageModelChoice = "auto";
+      }
+    }
     const opts = [
       `<option value="auto" ${cur === "auto" ? "selected" : ""}>生图：自动 (${esc(autoHint)})</option>`,
       `<option value="codex_cli" ${cur === "codex_cli" ? "selected" : ""}>生图：本机 Codex CLI${codexReady ? "" : ""}</option>`,
@@ -2630,7 +2637,7 @@
             if (modalSel.value === "__open_models_modal__") {
               modalSel.value = cv2State.imageModelChoice || "auto";
               if (window.GuaModals && typeof window.GuaModals.openModelsModal === "function") {
-                window.GuaModals.openModelsModal();
+                window.GuaModals.openModelsModal({ defaultKind: "image" });
               }
               return;
             }
@@ -4355,11 +4362,48 @@
 
   let _hydratingRunId = "";
   function hydrateLastRunIfPresent() {
-    // NEVER hijack `cv2State.stage` or overwrite the empty video import box on startup!
-    // Only record `lastCompletedRun` quietly so an optional "上次成片对比" link is available.
+    // Normal cold launches keep the import box clean; ONLY auto-open Stage 2 comparison board
+    // when an explicit one-shot `resume_stage2_run_id` handoff token is present in settings.
     const G = getG();
     if (!G || typeof G.rpc !== "function") return;
-    const lastRunId = G.state && G.state.settings && G.state.settings.last_clone_v2_run_id;
+    const st = (G.state && G.state.settings) || {};
+    const resumeS2Id = String(st.resume_stage2_run_id || "").trim();
+    if (resumeS2Id && _hydratingRunId !== `resume:${resumeS2Id}`) {
+      _hydratingRunId = `resume:${resumeS2Id}`;
+      st.resume_stage2_run_id = "";
+      G.rpc("save_settings", { settings: { resume_stage2_run_id: "" } }, { silent: true }).catch(() => {});
+      G.rpc("clone_v2_get_run", { run_id: resumeS2Id }, { silent: true })
+        .then((run) => {
+          if (run && run.run_id && Array.isArray(run.storyboard_segments) && run.storyboard_segments.length) {
+            if (run.product_id) {
+              cv2State._lastProductId = String(run.product_id);
+              cv2State._sessionBoundProduct = true;
+            }
+            cv2State.topMode = "single";
+            cv2State.runId = String(run.run_id);
+            cv2State.refVideoPath = String(run.orig_video_path || run.video_path || "");
+            cv2State.abRefVideoPath = String(run.video_path || "");
+            cv2State.refParsedOk = true;
+            if (run.person_image) {
+              cv2State.personEnabled = true;
+              cv2State.personImagePath = String(run.person_image);
+            }
+            if (run.script_strategy) {
+              cv2State.scriptStrategy = String(run.script_strategy);
+            }
+            if (window.GuaWizard && typeof window.GuaWizard.setUiViewMode === "function") {
+              window.GuaWizard.setUiViewMode("pro");
+            }
+            if (typeof G.switchMode === "function") {
+              G.switchMode("clone");
+            }
+            loadRunIntoStage2(run);
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+    const lastRunId = st.last_clone_v2_run_id;
     if (!lastRunId || _hydratingRunId === lastRunId) return;
     _hydratingRunId = String(lastRunId);
     G.rpc("clone_v2_get_run", { run_id: lastRunId }, { silent: true })
@@ -4385,6 +4429,10 @@
   function syncFromAppState() {
     const G = getG();
     if (!G) return;
+    const stResume = (G.state && G.state.settings) || {};
+    if (stResume.resume_stage2_run_id) {
+      hydrateLastRunIfPresent();
+    }
     const prod = typeof G.getActiveProduct === "function" ? G.getActiveProduct() : null;
     const curPid = (prod && prod.id) || "";
     const productChanged = Boolean(cv2State._lastProductId && curPid && curPid !== cv2State._lastProductId);
@@ -7473,7 +7521,7 @@
         if (e.target.value === "__open_models_modal__") {
           e.target.value = cv2State.imageModelChoice || "auto";
           if (window.GuaModals && typeof window.GuaModals.openModelsModal === "function") {
-            window.GuaModals.openModelsModal();
+            window.GuaModals.openModelsModal({ defaultKind: "image" });
           }
           return;
         }
@@ -7482,7 +7530,7 @@
           const G = getG();
           if (G) G.toast("豆包账号池尚未填写密钥，请在弹出的窗口中填入 sk-... 密钥后使用", true);
           if (window.GuaModals && typeof window.GuaModals.openModelsModal === "function") {
-            window.GuaModals.openModelsModal();
+            window.GuaModals.openModelsModal({ defaultKind: "image" });
           }
           return;
         }
@@ -7500,7 +7548,7 @@
         if (e.target.value === "__open_models_modal__") {
           e.target.value = cv2State.videoProfileId || "";
           if (window.GuaModals && typeof window.GuaModals.openModelsModal === "function") {
-            window.GuaModals.openModelsModal();
+            window.GuaModals.openModelsModal({ defaultKind: "video" });
           }
           return;
         }
@@ -7854,6 +7902,27 @@
     render();
   }
 
+  function selectImageProfile(profileId) {
+    const pid = String(profileId || "").trim();
+    if (!pid) return;
+    cv2State.imageModelChoice = pid === "doubao-pool-image" ? "doubao_pool" : `profile:${pid}`;
+    cv2State.lastBuildError = "";
+    try {
+      window.localStorage.setItem("guashop_cv2_image_choice", cv2State.imageModelChoice);
+    } catch (_e) {}
+    syncFromAppState();
+  }
+
+  function selectVideoProfile(profileId) {
+    const pid = String(profileId || "").trim();
+    if (!pid) return;
+    cv2State.videoProfileId = pid;
+    try {
+      window.localStorage.setItem("guashop_cv2_video_choice", cv2State.videoProfileId);
+    } catch (_e) {}
+    syncFromAppState();
+  }
+
   function markExplicitProductSelection() {
     cv2State._sessionBoundProduct = true;
   }
@@ -7869,6 +7938,8 @@
     refreshQueue: hydrateLastRunIfPresent,
     openAbCompareModal,
     syncFromAppState,
+    selectImageProfile,
+    selectVideoProfile,
     markExplicitProductSelection,
   };
 

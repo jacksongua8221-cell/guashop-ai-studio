@@ -42,8 +42,8 @@
       <h3>01 / AI 1:1 爆款复刻引擎</h3>
       <p>从原片逐帧结构取证到目标新商品视觉锁定，实现先验图、后出片的可控工业化复刻闭环：</p>
       <ul>
-        <li><b>全时段语音 + 烧录字幕双流校准</b>：结合本地 <code>Faster-Whisper</code> 与居中字幕 <code>RapidOCR</code> 采样，自动修正同音错字、价格与量词。</li>
-        <li><b>商品实拍图视觉解析与 1:1 换品</b>：自动识别主图、细节图与详情图真实包装规格及卖点，锁死原片句式骨架 90% 以上做原位换品改写。</li>
+        <li><b>常驻多线程极速拆解与双流校准</b>：常驻多线程池并发执行硬切/运镜检测、<code>YuNet</code> 5 关键点人脸锁位与四象限 <code>RapidOCR</code> 去字幕去角标，20 秒级原片无字底版提取仅需约 4~6 秒；同步结合 <code>Faster-Whisper</code> 自动校准同音错字。</li>
+        <li><b>商品主图去海报字与 1:1 换人换品</b>：自动剥离电商主图顶部平面海报横幅并提取纯净实物主体，逐格原位锁定原片全景/中景/手部微距景别与身体姿态，1:1 替换目标新人物与新商品。</li>
         <li><b>左右对比宫格与画笔圈选重绘</b>：提交生视频前先生成「左原片无字底版 vs 右替换复刻宫格」，支持对任意单格圈选涂抹局部重绘（支持 <code>Ctrl+Z</code> 逐笔撤回与自定义贴图替换）。</li>
       </ul>
     </td>
@@ -169,7 +169,7 @@ python -m venv .venv
       <h4>通道 B：官方公开 API 与本地模型</h4>
       <ul>
         <li><b>文字与多模态识图</b>：火山引擎方舟（<code>ark.cn-beijing.volces.com</code>）、DeepSeek 官方 API、阿里云百炼（Qwen-Plus / Qwen-VL）、硅基流动、Gemini、OpenAI 兼容网关。</li>
-        <li><b>生图与视频生成</b>：火山方舟 Seedream / Seedance、阿里云百炼 Wan2.2 动作复刻、OpenAI GPT-Image、本地 ChatGPT 订阅版 <code>Codex CLI</code> 及自定义兼容接口。</li>
+        <li><b>生图与视频生成</b>：火山方舟 Seedream / Seedance、Gemini 多图参考生图、OpenAI GPT-Image、Sub2API / NewAPI / SRAPI 等全协议多图参考中转网关（内置一键连通性测试）、阿里云百炼 Wan2.2 动作复刻及本地 ChatGPT 订阅版 <code>Codex CLI</code>。</li>
         <li><b>语音合成与字幕对齐</b>：内置免费 <code>Edge-TTS</code> 多音色合成与离线 <code>Faster-Whisper</code> 逐字对齐，支持接入本地 <code>Qwen3-TTS</code> 声音克隆、火山语音、MiniMax 与阿里云语音。</li>
       </ul>
     </td>
