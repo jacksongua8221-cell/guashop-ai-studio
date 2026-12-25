@@ -314,6 +314,43 @@ class OpenSourceEditionTests(unittest.TestCase):
             self.assertEqual(res_batch["failed"], [])
             self.assertEqual(res_batch["succeeded"], 4)
 
+    def test_07_sniffer_js_syntax_folder_import_and_latin1_header_guard(self) -> None:
+        """Verify browser sniffer/overlay JS passes `node --check`, `product_import_folder` supports `create_new`, and `_send_http` guards non-latin-1 headers."""
+        import shutil
+        import subprocess
+        from PIL import Image
+        from guashop_app.config import Store
+        from guashop_app.forensics_1to1 import compile_auto_15grid_prompt
+        from guashop_app.providers import _send_http
+        from guashop_app.radar_uncut_hub import get_browser_sniffer_js, get_external_overlay_js
+        from guashop_app.service import Service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            if shutil.which("node"):
+                for nm, fn in (("sniffer.js", get_browser_sniffer_js), ("overlay.js", get_external_overlay_js)):
+                    jp = tdir / nm
+                    jp.write_text(fn(), encoding="utf-8")
+                    chk = subprocess.run(["node", "--check", str(jp)], capture_output=True, text=True, encoding="utf-8")
+                    self.assertEqual(chk.returncode, 0, chk.stderr)
+
+            img_dir = tdir / "冬季牛奶绒四件套图包"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (320, 320), (120, 140, 180)).save(img_dir / "01_主图.png")
+            svc = Service(Store(tdir / "imp_store"))
+            imp = svc.dispatch_rpc("product_import_folder", {"folder_path": str(img_dir), "create_new": True})
+            self.assertIn("冬季牛奶绒四件套", imp["product"]["name"])
+
+            p_txt = compile_auto_15grid_prompt(
+                [{"index": 1, "start_sec": 0.0, "end_sec": 4.0, "duration_sec": 4.0, "product_in_frame": True}],
+                {"name": "测试商品"},
+                total_duration_sec=8.0,
+            )
+            self.assertIn("严禁在商品表面", p_txt)
+
+            with self.assertRaises(ValueError):
+                _send_http("GET", "http://127.0.0.1:9/noop", headers={"Authorization": "Bearer 中文非法密钥"}, timeout=0.2)
+
 
 if __name__ == "__main__":
     unittest.main()

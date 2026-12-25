@@ -4377,7 +4377,7 @@ class UncutFissionEngine:
                     if (breath_dyn_expr and breath_safe_static_expr and breath_dyn_expr in filter_complex_str)
                     else filter_complex_str
                 )
-                rescue_fc_str = safe_fc_str.replace(hdr_prefix, "") if hdr_prefix else safe_fc_str
+                rescue_fc_str = safe_fc_str.replace(SAFE_HDR_TONEMAP_PREFIX, "")
                 attempt_specs: list[tuple[list[str], str, bool]] = [(ef, filter_complex_str, True) for ef in enc_attempts]
                 if safe_fc_str != filter_complex_str:
                     attempt_specs.append((cpu_args, safe_fc_str, True))

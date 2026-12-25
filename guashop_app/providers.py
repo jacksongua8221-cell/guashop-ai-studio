@@ -459,6 +459,22 @@ def _send_http(method: str, url: str, **kwargs) -> requests.Response:
     with automatic fresh-socket & dual-path failover."""
     m_up = str(method or "GET").strip().upper()
     m_low = m_up.lower()
+    raw_hdrs = kwargs.get("headers")
+    if isinstance(raw_hdrs, dict):
+        safe_hdrs: dict[str, str] = {}
+        for hk, hv in raw_hdrs.items():
+            if hv is None:
+                continue
+            hk_str = str(hk)
+            hv_str = str(hv).strip()
+            try:
+                hv_str.encode("latin-1")
+            except UnicodeEncodeError:
+                if hk_str.lower() in {"authorization", "x-api-key", "api-key", "x-goog-api-key"}:
+                    raise ValueError("API Key 包含非法中文、空格或全角字符，请在「模型」配置中重新粘贴纯英文数字密钥") from None
+                hv_str = quote(hv_str, safe=" ,;:-_./")
+            safe_hdrs[hk_str] = hv_str
+        kwargs["headers"] = safe_hdrs
     parsed_u = urlsplit(str(url or ""))
     host_low = (parsed_u.hostname or "").lower()
     path_low = (parsed_u.path or "").lower()

@@ -44,6 +44,7 @@ _FFPROBE_CACHE: str | None = None
 _NVENC_CACHE: bool | None = None
 _HW_ENC_CACHE: dict[str, Any] | None = None
 _HW_ENC_MEMO: dict[str, dict[str, Any]] = {}
+_HW_ENC_KEY: str = ""
 _FPS_MODE_MEMO: dict[str, tuple[str, str]] = {}
 
 _BLACKBAR_LOCK = threading.RLock()
@@ -477,12 +478,11 @@ def detect_hw_encoder(executable: str | Path | None = None) -> dict[str, Any]:
     global _HW_ENC_CACHE, _NVENC_CACHE
     exe = str(executable) if executable else find_ffmpeg()
     key = os.path.normcase(str(Path(exe).resolve())) if Path(exe).exists() else os.path.normcase(exe)
+    global _HW_ENC_KEY
     with _NVENC_LOCK:
-        if executable is None and _HW_ENC_CACHE is None:
-            _HW_ENC_MEMO.clear()
-        if executable is None and _HW_ENC_CACHE is not None and key in _HW_ENC_MEMO:
+        if _HW_ENC_CACHE is not None and (executable is None or key == _HW_ENC_KEY):
             return dict(_HW_ENC_CACHE)
-        if key in _HW_ENC_MEMO:
+        if executable is not None and key in _HW_ENC_MEMO:
             return dict(_HW_ENC_MEMO[key])
 
         candidates = (
@@ -529,6 +529,7 @@ def detect_hw_encoder(executable: str | Path | None = None) -> dict[str, Any]:
             if _NVENC_CACHE is None:
                 _NVENC_CACHE = bool(chosen["nvenc"])
             _HW_ENC_CACHE = dict(chosen)
+            _HW_ENC_KEY = key
         return dict(chosen)
 
 

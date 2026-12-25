@@ -1060,7 +1060,7 @@ class Service:
             res_fld = self.products.import_images_from_folder(
                 pid,
                 str(a.get("folder_path") or a.get("path") or ""),
-                create_new_product=bool(a.get("create_new_product", False)),
+                create_new_product=bool(a.get("create_new_product", a.get("create_new", False))),
             )
             if res_fld.get("created_new"):
                 task = self.tasks.ensure_task_for_product(res_fld["product"]["id"], activate=True)

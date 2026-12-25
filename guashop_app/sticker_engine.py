@@ -1561,6 +1561,27 @@ def resolve_avatar_sticker_path(avatar_id: str = "") -> str:
     return catalog[0]["path"] if catalog else ""
 
 
+def _stop_failed_encoder(proc: Any) -> None:
+    """Terminate a failed FFmpeg encoder and release its pipes so the CPU retry can overwrite the same output file on Windows."""
+    for pipe_name in ("stdin", "stderr"):
+        pipe_obj = getattr(proc, pipe_name, None)
+        if pipe_obj is not None:
+            try:
+                pipe_obj.close()
+            except Exception:
+                pass
+            try:
+                setattr(proc, pipe_name, None)
+            except Exception:
+                pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5.0)
+    except Exception:
+        pass
+
+
 def render_video_with_stickers_and_face_shield(
     input_video: str | Path,
     output_video: str | Path,
@@ -2036,6 +2057,7 @@ def render_video_with_stickers_and_face_shield(
                         err_msg = b"".join(stderr_tail).decode("utf-8", errors="replace")[-320:]
                         if _allow_gpu and using_hw_enc:
                             cap.release()
+                            _stop_failed_encoder(enc_proc)
                             return render_video_with_stickers_and_face_shield(
                                 input_video,
                                 output_video,
@@ -2098,6 +2120,7 @@ def render_video_with_stickers_and_face_shield(
             if rc != 0 or not mux_out.is_file():
                 if _allow_gpu and using_hw_enc:
                     cap.release()
+                    _stop_failed_encoder(enc_proc)
                     return render_video_with_stickers_and_face_shield(
                         input_video,
                         output_video,
