@@ -25,7 +25,9 @@ from PIL import Image
 from .config import ASPECTS, ASSETS, DATA, OUTPUTS, VIDEO_EXTS, Store, atomic_json, now_iso
 from .media_engine import (
     CREATE_NO_WINDOW,
+    SAFE_HDR_TONEMAP_PREFIX,
     SDR_COLOR_TAGS,
+    cfr_sync_flags,
     extract_thumbnail,
     find_ffmpeg,
     managed_temp_workdir,
@@ -382,12 +384,7 @@ def fix_materials_for_qianchuan(
         trim_dur = min(299.0, max(0.5, round(ce - cs, 3)))
         black_box = UncutFissionEngine.detect_video_black_bars(src, src_w=raw_w, src_h=raw_h)
 
-        hdr_prefix = (
-            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
-            "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=limited,"
-            if is_hdr
-            else ""
-        )
+        hdr_prefix = SAFE_HDR_TONEMAP_PREFIX if is_hdr else ""
         fc_parts = UncutFissionEngine._build_qianchuan_canvas_expr(
             "[0:v]",
             "[vq]",
@@ -475,26 +472,43 @@ def fix_materials_for_qianchuan(
                 "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aout]"
             )
 
-        run_ffmpeg(
-            [
-                *in_args,
-                "-filter_complex", ";".join(fc_parts),
-                "-map", "[vout]",
-                "-map", "[aout]",
-                *video_encode_args(prefer_gpu=True),
-                "-r", "30",
-                "-vsync", "cfr",
-                "-maxrate", "4200k",
-                "-bufsize", "8400k",
-                *SDR_COLOR_TAGS,
-                "-c:a", "aac",
-                "-b:a", "160k" if has_audio else "128k",
-                "-ar", "44100",
-                "-shortest",
-                str(dst),
-            ],
-            timeout=360.0,
-        )
+        ff_exe = find_ffmpeg()
+        cfr_toks = cfr_sync_flags(ff_exe)
+        enc_candidates = [
+            video_encode_args(prefer_gpu=True, executable=ff_exe),
+            video_encode_args(prefer_gpu=False, executable=ff_exe),
+        ]
+        last_fx_exc: Exception | None = None
+        for cur_enc in enc_candidates:
+            try:
+                run_ffmpeg(
+                    [
+                        *in_args,
+                        "-filter_complex", ";".join(fc_parts),
+                        "-map", "[vout]",
+                        "-map", "[aout]",
+                        *cur_enc,
+                        "-r", "30",
+                        *cfr_toks,
+                        "-maxrate", "4200k",
+                        "-bufsize", "8400k",
+                        *SDR_COLOR_TAGS,
+                        "-c:a", "aac",
+                        "-b:a", "160k" if has_audio else "128k",
+                        "-ar", "44100",
+                        "-shortest",
+                        str(dst),
+                    ],
+                    timeout=360.0,
+                    executable=ff_exe,
+                )
+                last_fx_exc = None
+                break
+            except Exception as fx_exc:
+                last_fx_exc = fx_exc
+                dst.unlink(missing_ok=True)
+        if last_fx_exc is not None:
+            raise last_fx_exc
 
         # Embed crisp non-black first-frame cover & single-pass faststart mux
         cov_tmp = dst.with_name(f".{dst.stem}.{idx}.cov.jpg")

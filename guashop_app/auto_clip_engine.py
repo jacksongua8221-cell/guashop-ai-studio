@@ -52,6 +52,7 @@ from .config import (
     now_iso,
 )
 from .media_engine import (
+    SAFE_HDR_TONEMAP_PREFIX,
     SDR_COLOR_TAGS,
     extract_thumbnail,
     managed_temp_workdir,
@@ -1370,10 +1371,7 @@ class AutoClipEngine:
 
                     vf_chain: list[str] = []
                     if is_hdr:
-                        vf_chain.append(
-                            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
-                            "zscale=t=bt709:m=bt709:r=limited,format=yuv420p"
-                        )
+                        vf_chain.append(f"{SAFE_HDR_TONEMAP_PREFIX}format=yuv420p")
                     # AutoClip 16:9 -> 9:16 Speaker C-Position Portrait Tracking Crop
                     if smart_portrait_crop and src_w > src_h:
                         crop_w = max(64, (int(round(src_h * 9.0 / 16.0)) // 2) * 2)

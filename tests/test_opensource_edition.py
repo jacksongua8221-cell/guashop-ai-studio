@@ -238,6 +238,82 @@ class OpenSourceEditionTests(unittest.TestCase):
         self.assertNotIn("<Picture", dp_one)
         self.assertNotIn("@参考图", dp_one)
 
+    def test_06_uncut_fission_transcode_all_modes_on_bundled_ffmpeg(self) -> None:
+        """Verify Uncut Fission (`deep_v3`, `hook_3s_fission`, `cmos=False`, 10-bit HDR, odd dims, 6s preview) works on FFmpeg 9.x (`imageio_ffmpeg`)."""
+        import subprocess
+        from guashop_app import media_engine as me
+        from guashop_app.config import Store
+        from guashop_app.service import Service
+
+        ff_exe = me.find_ffmpeg()
+        self.assertIn("-fps_mode", me.cfr_sync_flags(ff_exe))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            svc = Service(Store(tdir / "uf_store"))
+
+            odd_mp4 = tdir / "odd_719x1279_16k.mp4"
+            subprocess.run(
+                [
+                    ff_exe, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=719x1279:rate=25:duration=2.0",
+                    "-f", "lavfi", "-i", "sine=frequency=520:sample_rate=16000:duration=2.0",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p",
+                    "-c:a", "aac", "-b:a", "48k", "-ac", "1",
+                    str(odd_mp4),
+                ],
+                check=True,
+            )
+            hdr_mp4 = tdir / "hdr10_partial_bt2020.mp4"
+            subprocess.run(
+                [
+                    ff_exe, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=540x960:rate=30:duration=2.0",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2.0",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
+                    "-x264-params", "colorprim=bt2020",
+                    "-color_primaries", "bt2020",
+                    "-c:a", "aac", "-b:a", "96k",
+                    str(hdr_mp4),
+                ],
+                check=True,
+            )
+            self.assertTrue(me.probe_media(hdr_mp4).get("is_hdr"))
+
+            prev = svc.uncut_fission.preview_fission_6s(
+                video_path=str(odd_mp4),
+                mode="deep_v3",
+                dynamic_breath_enabled=True,
+                qianchuan_auto_fit=True,
+            )
+            self.assertTrue(prev.get("ok"), prev)
+            self.assertTrue(Path(prev["output_path"]).is_file())
+
+            res_nocmos = svc.uncut_fission.run_fission_batch(
+                video_paths=[str(odd_mp4)],
+                mode="deep_v3",
+                variants_per_video=1,
+                out_dir=tdir / "out_nocmos",
+                matrix={"freq_dark_wm": True, "cmos_sensor": False, "first_frame": True, "acoustic_reshape": True},
+                dynamic_breath_enabled=False,
+            )
+            self.assertEqual(res_nocmos["failed"], [])
+            self.assertEqual(res_nocmos["succeeded"], 1)
+
+            res_batch = svc.uncut_fission.run_fission_batch(
+                video_paths=[str(hdr_mp4), str(odd_mp4)],
+                mode="hook_3s_fission",
+                variants_per_video=2,
+                max_workers=2,
+                out_dir=tdir / "out_batch",
+                dynamic_breath_enabled=True,
+                ab_ghost_enabled=True,
+                real_camera_gps_enabled=True,
+                qianchuan_auto_fit=True,
+            )
+            self.assertEqual(res_batch["failed"], [])
+            self.assertEqual(res_batch["succeeded"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

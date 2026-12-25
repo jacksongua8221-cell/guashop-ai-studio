@@ -29,7 +29,9 @@ import requests
 from .config import ASSETS, OUTPUTS, VIDEO_EXTS, Store, now_iso
 from .media_engine import (
     CREATE_NO_WINDOW,
+    SAFE_HDR_TONEMAP_PREFIX,
     SDR_COLOR_TAGS,
+    cfr_sync_flags,
     detect_hw_encoder,
     detect_nvenc,
     extract_thumbnail,
@@ -207,6 +209,30 @@ def _run_ffmpeg_streaming_progress(
         errors="replace",
         creationflags=CREATE_NO_WINDOW,
     )
+    stderr_tail: list[str] = []
+    stderr_chars = 0
+
+    def _drain_stderr() -> None:
+        nonlocal stderr_chars
+        err_pipe = proc.stderr
+        if err_pipe is None:
+            return
+        try:
+            while True:
+                chunk = err_pipe.read(2048)
+                if not chunk:
+                    break
+                stderr_tail.append(chunk)
+                stderr_chars += len(chunk)
+                while stderr_chars > 24576 and len(stderr_tail) > 1:
+                    dropped = stderr_tail.pop(0)
+                    stderr_chars -= len(dropped)
+        except Exception:
+            pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True, name="gs-uncut-ff-stderr")
+    stderr_thread.start()
+
     t0 = time.monotonic()
     last_emit = 0.0
     cur_sec = 0.0
@@ -250,12 +276,14 @@ def _run_ffmpeg_streaming_progress(
                                 cancel_event.set()
                             proc.kill()
                             raise RuntimeError("任务已由用户手动取消") from cb_exc
-        stderr_txt = proc.stderr.read() if proc.stderr is not None else ""
-        rc = proc.wait(timeout=10.0)
+        rc = proc.wait(timeout=15.0)
+        stderr_thread.join(timeout=3.0)
+        stderr_txt = "".join(stderr_tail)
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("任务已由用户手动取消")
         if rc != 0:
-            raise RuntimeError(f"FFmpeg 退出码 {rc}: {stderr_txt.strip()[-320:]}")
+            rc_hex = f" (0x{rc & 0xFFFFFFFF:08X})" if (rc < 0 or rc > 255) else ""
+            raise RuntimeError(f"FFmpeg 退出码 {rc}{rc_hex}: {stderr_txt.strip()[-360:]}")
     finally:
         if proc.poll() is None:
             try:
@@ -3368,8 +3396,15 @@ class UncutFissionEngine:
         crop_prefix = ""
         eff_w, eff_h = raw_w, raw_h
         if qianchuan_auto_fit and black_box is not None:
-            bx, by, bw, bh = black_box
-            crop_prefix = f"crop={bw}:{bh}:{bx}:{by},"
+            bx_raw, by_raw, bw_raw, bh_raw = black_box
+            bx = max(0, min(max(0, raw_w - 16), (int(bx_raw) // 2) * 2))
+            by = max(0, min(max(0, raw_h - 16), (int(by_raw) // 2) * 2))
+            bw = max(16, min(max(16, raw_w - bx), (int(bw_raw) // 2) * 2))
+            bh = max(16, min(max(16, raw_h - by), (int(bh_raw) // 2) * 2))
+            crop_prefix = (
+                f"crop='min(iw,{bw})':'min(ih,{bh})':"
+                f"'min(max(0,iw-{bw}),{bx})':'min(max(0,ih-{bh}),{by})',"
+            )
             eff_w, eff_h = bw, bh
 
         if not qianchuan_auto_fit:
@@ -3563,6 +3598,7 @@ class UncutFissionEngine:
                 use_cmos = bool(matrix_flags.get("cmos_sensor", True))
                 use_first = bool(matrix_flags.get("first_frame", True)) and (src_dur >= 0.8)
                 use_acoustic = bool(matrix_flags.get("acoustic_reshape", True))
+                work_sr = 48000 if int(source_sr or 0) == 48000 else 44100
 
                 # Build extra FFmpeg inputs dynamically with exact indices
                 input_args: list[str] = ["-i", str(src_resolved)]
@@ -3576,12 +3612,7 @@ class UncutFissionEngine:
                     return idx_ret
 
                 fc_parts: list[str] = []
-                hdr_prefix = (
-                    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
-                    "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=limited,"
-                    if is_hdr
-                    else ""
-                )
+                hdr_prefix = SAFE_HDR_TONEMAP_PREFIX if is_hdr else ""
 
                 # Step A: Base video & audio source (handles hook_3s_fission cross-splice or punch-zoom)
                 active_audio_label = ""
@@ -3605,12 +3636,13 @@ class UncutFissionEngine:
                         d_idx = _add_input("-t", f"{intro_d + 0.25:.3f}", "-i", str(donor_resolved))
                         used_donor_str = str(donor_resolved)
                         fps_str = f"{src_fps:.3f}"
+                        d_hdr_prefix = SAFE_HDR_TONEMAP_PREFIX if bool(d_info.get("is_hdr")) else ""
                         fc_parts.append(f"[{d_idx}:V:0]trim=0:{intro_d:.3f},setpts=PTS-STARTPTS[vhtrim]")
                         fc_parts.extend(
                             self._build_qianchuan_canvas_expr(
                                 "[vhtrim]",
                                 "[vhook]",
-                                hdr_prefix="",
+                                hdr_prefix=d_hdr_prefix,
                                 raw_w=d_raw_w,
                                 raw_h=d_raw_h,
                                 canvas_w=src_w,
@@ -3643,16 +3675,16 @@ class UncutFissionEngine:
                             if d_has_audio:
                                 fc_parts.append(
                                     f"[{d_idx}:a]atrim=0:{intro_d:.3f},asetpts=PTS-STARTPTS,"
-                                    f"aresample={source_sr},aformat=sample_fmts=fltp:sample_rates={source_sr}:channel_layouts=stereo[ahook]"
+                                    f"aresample={work_sr},aformat=sample_fmts=fltp:sample_rates={work_sr}:channel_layouts=stereo[ahook]"
                                 )
                             else:
                                 fc_parts.append(
-                                    f"anullsrc=r={source_sr}:cl=stereo,atrim=0:{intro_d:.3f},asetpts=PTS-STARTPTS,"
-                                    f"aformat=sample_fmts=fltp:sample_rates={source_sr}:channel_layouts=stereo[ahook]"
+                                    f"anullsrc=r={work_sr}:cl=stereo,atrim=0:{intro_d:.3f},asetpts=PTS-STARTPTS,"
+                                    f"aformat=sample_fmts=fltp:sample_rates={work_sr}:channel_layouts=stereo[ahook]"
                                 )
                             fc_parts.append(
                                 f"[0:a:0]atrim=start={body_start:.3f},asetpts=PTS-STARTPTS,"
-                                f"aresample={source_sr},aformat=sample_fmts=fltp:sample_rates={source_sr}:channel_layouts=stereo[abody]"
+                                f"aresample={work_sr},aformat=sample_fmts=fltp:sample_rates={work_sr}:channel_layouts=stereo[abody]"
                             )
                             fc_parts.append("[vhook][ahook][vbody][abody]concat=n=2:v=1:a=1[vsrc][asrc]")
                             active_audio_label = "[asrc]"
@@ -3752,7 +3784,9 @@ class UncutFissionEngine:
                 t_sample = 0.0
                 gop_len = 0
                 lowpass_hz = 0
-                shifted_sr = source_sr
+                shifted_sr = work_sr
+                breath_dyn_expr = ""
+                breath_safe_static_expr = ""
 
                 # Matrix 1: freq_dark_wm (频域暗水印剥离 — fused fast 2-stage sub-pixel resample + chroma micro-perturbation)
                 if use_freq:
@@ -3826,42 +3860,38 @@ class UncutFissionEngine:
                             cmos_head.append(f"rotate={rad:.5f}:ow=iw:oh=ih:c=black:bilinear=1")
 
                     v_filters.extend(cmos_head)
-                    breath_dyn_expr = ""
-                    breath_safe_static_expr = ""
                     if dynamic_breath_enabled:
-                        b_base = round(max(zoom, 1.030) + 0.004, 4)
+                        # Constant-dimension overscaled canvas + dual-harmonic Lissajous viewport drift:
+                        # avoids per-frame `scale=eval=frame` swscale buffer reallocation crashes (`0xC0000005` on Windows)
+                        # while delivering continuous organic micro-breathing motion across every frame.
+                        b_base = round(max(zoom, 1.030) + 0.006, 4)
                         b_amp = round(rng.uniform(0.006, 0.010), 4)
                         b_per = round(rng.uniform(3.4, 5.6), 2)
                         b_phase = round(rng.uniform(0.0, 6.28), 2)
+                        b_phase2 = round(rng.uniform(0.0, 6.28), 2)
                         px_per = round(rng.uniform(4.1, 6.8), 2)
                         py_per = round(rng.uniform(4.5, 7.2), 2)
                         intrude_b = int(math.ceil(max(src_w, src_h) * abs(math.sin(rad)) * 0.55)) + 2 if rad != 0.0 else 2
-                        min_mw = max(4.0, src_w * (b_base - b_amp - 1.0) - intrude_b * 2)
-                        min_mh = max(4.0, src_h * (b_base - b_amp - 1.0) - intrude_b * 2)
-                        pan_ax = max(1, min(8, int(min_mw * 0.34)))
-                        pan_ay = max(2, min(12, int(min_mh * 0.34)))
+                        zw_b_safe = max(src_w + intrude_b * 2 + 20, (int(round(src_w * (b_base + b_amp))) // 2) * 2)
+                        zh_b_safe = max(src_h + intrude_b * 2 + 28, (int(round(src_h * (b_base + b_amp))) // 2) * 2)
+                        avail_mx = max(4, (zw_b_safe - src_w) // 2 - intrude_b)
+                        avail_my = max(6, (zh_b_safe - src_h) // 2 - intrude_b)
+                        pan_ax = max(2, min(10, int(avail_mx * 0.62)))
+                        pan_ay = max(3, min(14, int(avail_my * 0.62)))
+                        pan_ax2 = max(1, min(5, max(1, avail_mx - pan_ax)))
+                        pan_ay2 = max(1, min(7, max(1, avail_my - pan_ay)))
                         breath_dyn_expr = (
-                            f"scale=w='trunc(({src_w}*({b_base:.4f}+{b_amp:.4f}*sin(2*PI*t/{b_per:.2f}+{b_phase:.2f})))/2)*2':"
-                            f"h='trunc(({src_h}*({b_base:.4f}+{b_amp:.4f}*sin(2*PI*t/{b_per:.2f}+{b_phase:.2f})))/2)*2':"
-                            f"eval=frame:flags=bicubic,format=yuv444p,"
-                            f"crop={src_w}:{src_h}:"
-                            f"'(iw-{src_w})/2+{pan_ax}*sin(2*PI*t/{px_per:.2f}+{b_phase:.2f})':"
-                            f"'(ih-{src_h})/2+{pan_ay}*cos(2*PI*t/{py_per:.2f}+{b_phase:.2f})',"
-                            f"format=yuv420p,setsar=1"
-                        )
-                        zw_b_safe = max(src_w + pan_ax * 2 + 4, (int(round(src_w * (b_base + b_amp))) // 2) * 2)
-                        zh_b_safe = max(src_h + pan_ay * 2 + 4, (int(round(src_h * (b_base + b_amp))) // 2) * 2)
-                        breath_safe_static_expr = (
                             f"scale={zw_b_safe}:{zh_b_safe}:flags=bicubic,"
                             f"crop={src_w}:{src_h}:"
-                            f"'(iw-{src_w})/2+{pan_ax}*sin(2*PI*t/{px_per:.2f}+{b_phase:.2f})':"
-                            f"'(ih-{src_h})/2+{pan_ay}*cos(2*PI*t/{py_per:.2f}+{b_phase:.2f})',"
+                            f"'(iw-{src_w})/2+{pan_ax}*sin(2*PI*t/{px_per:.2f}+{b_phase:.2f})+{pan_ax2}*sin(2*PI*t/{b_per:.2f}+{b_phase2:.2f})':"
+                            f"'(ih-{src_h})/2+{pan_ay}*cos(2*PI*t/{py_per:.2f}+{b_phase:.2f})+{pan_ay2}*cos(2*PI*t/{b_per:.2f}+{b_phase2:.2f})',"
                             f"format=yuv420p,setsar=1"
                         )
+                        breath_safe_static_expr = breath_dyn_expr
                         v_filters.append(breath_dyn_expr)
                         if use_cmos:
                             v_filters.append(f"noise=c0s={min(2, alls)}:c0f=t")
-                        tel_parts.append(f"动态连续微呼吸推拉({b_base:.3f}±{b_amp:.3f}x·周期{b_per:.1f}s·漂移±{pan_ax},{pan_ay}px)")
+                        tel_parts.append(f"动态连续微呼吸推拉({b_base:.3f}±{b_amp:.3f}x·周期{b_per:.1f}s·双频漂移±{pan_ax + pan_ax2},{pan_ay + pan_ay2}px)")
                     else:
                         # Compute corner-intrusion-safe even pan offset inside zoomed frame
                         intrude_x = int(math.ceil(src_h * abs(math.sin(rad)) * eff_zoom * 0.5)) + 2 if rad != 0.0 else 2
@@ -3915,8 +3945,8 @@ class UncutFissionEngine:
                     if has_audio:
                         p_sign = rng.choice((-1.0, 1.0))
                         pitch_factor = 1.0 + p_sign * rng.uniform(0.004, 0.012) * min(1.2, s_mul)
-                        shifted_sr = max(8000, int(round(source_sr * pitch_factor)))
-                        actual_pitch = shifted_sr / float(source_sr)
+                        shifted_sr = max(8000, int(round(work_sr * pitch_factor)))
+                        actual_pitch = shifted_sr / float(work_sr)
                         # Compensate atempo by actual_pitch so net audio speed == video tempo to the sub-ms!
                         eff_atempo = min(1.95, max(0.55, tempo / actual_pitch))
                         g1 = rng.uniform(-1.3, 1.5) * min(1.25, s_mul)
@@ -3944,9 +3974,9 @@ class UncutFissionEngine:
                         air_amp = rng.uniform(0.014, 0.021)
                         air_weight = rng.uniform(0.030, 0.043)
                         af_chain = (
-                            f"aresample={source_sr},"
+                            f"aresample={work_sr},"
                             f"asetrate={shifted_sr},"
-                            f"aresample={source_sr},"
+                            f"aresample={work_sr},"
                             f"highpass=f=42,"
                             f"lowpass=f={lowpass_hz},"
                             f"equalizer=f=260:t=q:w=1:g={g1:.2f},"
@@ -4155,7 +4185,7 @@ class UncutFissionEngine:
                 out_has_audio = has_audio or synth_compliance_audio or has_ab_bgm
                 ab_bgm_lbl = ""
                 if has_ab_bgm and ab_bgm_track is not None:
-                    ab_sr = source_sr if has_audio else 44100
+                    ab_sr = work_sr if has_audio else 44100
                     t_dur_bgm = float(ab_bgm_duration or 0.0)
                     if t_dur_bgm > (est_out_dur + 2.0):
                         max_ss = min(165.0, max(0.5, t_dur_bgm - est_out_dur - 1.2))
@@ -4202,30 +4232,30 @@ class UncutFissionEngine:
                             )
                         fc_parts.append(
                             f"{in_aud_lbl}{af_chain},"
-                            f"aformat=sample_fmts=fltp:sample_rates={source_sr}:channel_layouts=stereo,"
+                            f"aformat=sample_fmts=fltp:sample_rates={work_sr}:channel_layouts=stereo,"
                             f"channelsplit=channel_layout=stereo[aL_s][aR_s];"
                             f"[aL_s]adelay={d_l_ms:.3f},aecho=1.0:0.99:{ec_l_ms:.1f}:{ec_l_w:.4f}[aL_d];"
                             f"[aR_s]adelay={d_r_ms:.3f},aecho=1.0:0.99:{ec_r_ms:.1f}:{ec_r_w:.4f}[aR_d];"
                             f"[aL_d][aR_d]join=inputs=2:channel_layout=stereo[a_st];"
-                            f"anoisesrc=color=pink:r={source_sr}:a={air_amp:.5f}:d={air_dur:.3f}:seed={air_seed},"
+                            f"anoisesrc=color=pink:r={work_sr}:a={air_amp:.5f}:d={air_dur:.3f}:seed={air_seed},"
                             f"highpass=f={air_hp},lowpass=f={air_lp},"
-                            f"aformat=sample_fmts=fltp:sample_rates={source_sr}:channel_layouts=stereo[a_air];"
+                            f"aformat=sample_fmts=fltp:sample_rates={work_sr}:channel_layouts=stereo[a_air];"
                             f"{mix_expr}"
                             f"alimiter=limit=0.985:level=false,"
                             f"atrim=0:{est_out_dur:.4f},asetpts=PTS-STARTPTS,"
-                            f"aformat=sample_fmts=fltp:sample_rates={source_sr}:channel_layouts=stereo[aout]"
+                            f"aformat=sample_fmts=fltp:sample_rates={work_sr}:channel_layouts=stereo[aout]"
                         )
                         map_audio_label = "[aout]"
                     elif ab_bgm_lbl:
                         in_aud_lbl = active_audio_label if active_audio_label else "[0:a:0]"
                         fc_parts.append(
-                            f"{in_aud_lbl}aresample={source_sr},"
-                            f"aformat=sample_fmts=fltp:sample_rates={source_sr}:channel_layouts=stereo[a_orig];"
+                            f"{in_aud_lbl}aresample={work_sr},"
+                            f"aformat=sample_fmts=fltp:sample_rates={work_sr}:channel_layouts=stereo[a_orig];"
                             f"[a_orig]{ab_bgm_lbl}amix=inputs=2:duration=first:dropout_transition=0:"
                             f"weights='1 1':normalize=0,"
                             f"alimiter=limit=0.985:level=false,"
                             f"atrim=0:{est_out_dur:.4f},asetpts=PTS-STARTPTS,"
-                            f"aformat=sample_fmts=fltp:sample_rates={source_sr}:channel_layouts=stereo[aout]"
+                            f"aformat=sample_fmts=fltp:sample_rates={work_sr}:channel_layouts=stereo[aout]"
                         )
                         map_audio_label = "[aout]"
                     elif active_audio_label:
@@ -4275,7 +4305,7 @@ class UncutFissionEngine:
                 else:
                     cap_kbps = min(5600, max(1900, int(src_total_kbps * 1.35)))
                 rate_cap_flags = ["-maxrate", f"{cap_kbps}k", "-bufsize", f"{cap_kbps * 2}k"]
-                cfr_flags = ["-r", "30", "-vsync", "cfr"] if use_qc_fit else []
+                cfr_flags = ["-r", "30", *cfr_sync_flags(ffmpeg_exe)] if use_qc_fit else []
 
                 # Quantization micro-perturbation (NVENC CQ/AQ + x264 qcomp/aq-strength/deblock/scenecut) & irregular keyframe schedule
                 q_val = rng.choice((19, 20, 21)) if strength == "light" else rng.choice((20, 21, 22))
@@ -4286,7 +4316,7 @@ class UncutFissionEngine:
                 x_sc = rng.randint(38, 54)
 
                 run_face_shield = bool(face_shield_enabled and mode != "lossless_scrub")
-                gpu_base = list(video_encode_args(prefer_gpu=True, quality_enhance=False))
+                gpu_base = list(video_encode_args(prefer_gpu=True, quality_enhance=False, executable=ffmpeg_exe))
                 is_hw_gpu = False
                 if run_face_shield:
                     # Pass 1 feeds YuNet OpenCV Pass 2 directly: use zero-B-frame ultrafast QP16 intermediate
@@ -4347,9 +4377,11 @@ class UncutFissionEngine:
                     if (breath_dyn_expr and breath_safe_static_expr and breath_dyn_expr in filter_complex_str)
                     else filter_complex_str
                 )
-                attempt_specs: list[tuple[list[str], str]] = [(ef, filter_complex_str) for ef in enc_attempts]
+                rescue_fc_str = safe_fc_str.replace(hdr_prefix, "") if hdr_prefix else safe_fc_str
+                attempt_specs: list[tuple[list[str], str, bool]] = [(ef, filter_complex_str, True) for ef in enc_attempts]
                 if safe_fc_str != filter_complex_str:
-                    attempt_specs.append((cpu_args, safe_fc_str))
+                    attempt_specs.append((cpu_args, safe_fc_str, True))
+                attempt_specs.append((cpu_args, rescue_fc_str, False))
 
                 irregular_kfs = self._build_irregular_keyframes(rng, est_out_dur, mode=mode, strength=strength)
                 if target_platform in ("kuaishou", "all_three"):
@@ -4379,7 +4411,7 @@ class UncutFissionEngine:
 
                 encoded_ok = False
                 last_err: Exception | None = None
-                for enc_flags, active_fc_str in attempt_specs:
+                for enc_flags, active_fc_str, allow_bsf in attempt_specs:
                     ff_args: list[str | Path] = [
                         "-y",
                         *input_args,
@@ -4402,7 +4434,9 @@ class UncutFissionEngine:
                                 "-b:a",
                                 "160k" if has_audio else "128k",
                                 "-ar",
-                                str(source_sr if has_audio else 44100),
+                                str(work_sr if has_audio else 44100),
+                                "-ac",
+                                "2",
                             ]
                         )
                     else:
@@ -4414,7 +4448,8 @@ class UncutFissionEngine:
                         plat_mux_flags.append(str(gop_len))
                         if irregular_kfs:
                             plat_mux_flags.extend(["-force_key_frames", ",".join(irregular_kfs)])
-                        plat_mux_flags.extend(["-bsf:v:0", dev_profile["bsf_h264"]])
+                        if allow_bsf:
+                            plat_mux_flags.extend(["-bsf:v:0", dev_profile["bsf_h264"]])
                     if brand_tag:
                         plat_mux_flags.extend(["-brand", brand_tag])
 
@@ -5523,12 +5558,15 @@ class UncutFissionEngine:
                     "-i", str(src_p),
                     "-map", "0:V:0",
                     "-map", "0:a?",
+                    "-vf", "scale='max(2,trunc(iw/2)*2)':'max(2,trunc(ih/2)*2)',format=yuv420p",
                     "-c:v", "libx264",
                     "-preset", "ultrafast",
                     "-crf", "18",
                     "-pix_fmt", "yuv420p",
                     "-c:a", "aac",
                     "-b:a", "128k",
+                    "-ar", "44100",
+                    "-ac", "2",
                     str(slice_tmp),
                 ],
                 timeout=45.0,

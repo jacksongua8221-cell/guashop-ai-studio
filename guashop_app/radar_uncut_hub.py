@@ -33,6 +33,7 @@ import requests
 from .config import DATA, OUTPUTS, VIDEO_EXTS, Store, now_iso
 from .media_engine import (
     CREATE_NO_WINDOW,
+    SAFE_HDR_TONEMAP_PREFIX,
     SDR_COLOR_TAGS,
     extract_thumbnail,
     find_ffmpeg,
@@ -8199,10 +8200,7 @@ class RadarUncutHub:
             elif mode == "anti_dup_light":
                 v_chain_parts: list[str] = []
                 if is_hdr:
-                    v_chain_parts.append(
-                        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
-                        "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=limited,format=yuv420p"
-                    )
+                    v_chain_parts.append(f"{SAFE_HDR_TONEMAP_PREFIX}format=yuv420p")
                 v_chain_parts.extend(
                     [
                         "setpts=PTS/1.02",

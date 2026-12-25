@@ -22,6 +22,7 @@ from .config import (
     atomic_json,
 )
 from .media_engine import (
+    SAFE_HDR_TONEMAP_PREFIX,
     SDR_COLOR_TAGS,
     detect_black_bars,
     detect_nvenc,
@@ -1115,10 +1116,7 @@ def compose_timeline_mp4(
                     vf_chain.append(f"crop={cw}:{ch}:{cx}:{cy}")
 
             if not is_img and hdr_to_sdr and info.get("is_hdr"):
-                vf_chain.append(
-                    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
-                    "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=limited,format=yuv420p"
-                )
+                vf_chain.append(f"{SAFE_HDR_TONEMAP_PREFIX}format=yuv420p")
 
             if is_img and ken_burns:
                 kb_w = (int(round(width * 1.12)) // 2) * 2

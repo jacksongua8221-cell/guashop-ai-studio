@@ -28,6 +28,14 @@ SDR_COLOR_TAGS = (
     "-colorspace", "bt709",
     "-color_range", "tv",
 )
+# Explicit input transfer/matrix/primaries fallback prevents libzimg `code 3074: no path between colorspaces`
+# on partially-tagged 10-bit BT.2020 / iPhone HLG / HDR10 streams across FFmpeg 5.x–9.x.
+SAFE_HDR_TONEMAP_PREFIX = (
+    "zscale=tin=arib-std-b67:min=bt2020nc:pin=bt2020:rin=tv:"
+    "t=linear:m=bt2020nc:p=bt2020:r=tv:npl=100,"
+    "format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+    "zscale=t=bt709:m=bt709:r=tv,"
+)
 
 _BIN_LOCK = threading.RLock()
 _NVENC_LOCK = threading.RLock()
@@ -35,6 +43,8 @@ _FFMPEG_CACHE: str | None = None
 _FFPROBE_CACHE: str | None = None
 _NVENC_CACHE: bool | None = None
 _HW_ENC_CACHE: dict[str, Any] | None = None
+_HW_ENC_MEMO: dict[str, dict[str, Any]] = {}
+_FPS_MODE_MEMO: dict[str, tuple[str, str]] = {}
 
 _BLACKBAR_LOCK = threading.RLock()
 _BLACKBAR_MEMO: dict[str, dict[str, list[int] | None]] = {}
@@ -263,6 +273,7 @@ def _probe_via_ffprobe_or_ffmpeg(p: Path) -> dict[str, Any]:
             trc = str((vs or {}).get("color_transfer") or "").lower()
             is_hdr = trc in ("smpte2084", "arib-std-b67") or ("10" in pix_fmt and "bt2020" in str((vs or {}).get("color_primaries") or "").lower())
             audio_codec = str((aus or {}).get("codec_name") or "").lower()
+            sample_rate = int((aus or {}).get("sample_rate") or 0)
             return {
                 "path": str(p),
                 "name": p.name,
@@ -272,6 +283,7 @@ def _probe_via_ffprobe_or_ffmpeg(p: Path) -> dict[str, Any]:
                 "fps": round(fps, 3) if fps > 0 else 30.0,
                 "has_audio": aus is not None,
                 "audio_codec": audio_codec,
+                "sample_rate": sample_rate,
                 "codec": codec,
                 "pix_fmt": pix_fmt,
                 "is_hdr": bool(is_hdr),
@@ -394,6 +406,7 @@ def probe_media(path: str | Path) -> dict[str, Any]:
 
             actx = astream.codec_context if astream is not None else None
             audio_codec = str(getattr(actx, "name", "") or "").lower()
+            sample_rate = int(getattr(actx, "sample_rate", 0) or 0)
             is_hdr = (color_trc in (16, 18)) or (("10" in pix_fmt or "p010" in pix_fmt) and color_primaries == 9)
             return _store_and_return({
                 "path": str(p),
@@ -404,6 +417,7 @@ def probe_media(path: str | Path) -> dict[str, Any]:
                 "fps": round(fps if fps > 0 else 30.0, 3),
                 "has_audio": astream is not None,
                 "audio_codec": audio_codec,
+                "sample_rate": sample_rate,
                 "codec": codec,
                 "pix_fmt": pix_fmt,
                 "is_hdr": bool(is_hdr),
@@ -418,13 +432,58 @@ def probe_media(path: str | Path) -> dict[str, Any]:
         return _store_and_return(_probe_via_ffprobe_or_ffmpeg(p))
 
 
-def detect_hw_encoder() -> dict[str, Any]:
-    """Cached real-encode probe across NVIDIA `h264_nvenc`, Intel `h264_qsv`, and AMD `h264_amf`."""
+def cfr_sync_flags(executable: str | Path | None = None) -> list[str]:
+    """Return `['-fps_mode', 'cfr']` on FFmpeg 5.1–9.x+ (where `-vsync` was removed in 8.0+), falling back to `['-vsync', 'cfr']` on legacy 4.x."""
+    exe = str(executable) if executable else find_ffmpeg()
+    key = os.path.normcase(str(Path(exe).resolve())) if Path(exe).exists() else os.path.normcase(exe)
+    with _BIN_LOCK:
+        cached = _FPS_MODE_MEMO.get(key)
+        if cached is not None:
+            return list(cached)
+        try:
+            proc = subprocess.run(
+                [
+                    exe,
+                    "-hide_banner",
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=16x16:r=30:d=0.05",
+                    "-frames:v",
+                    "1",
+                    "-fps_mode",
+                    "cfr",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=6.0,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            chosen = ("-fps_mode", "cfr") if proc.returncode == 0 else ("-vsync", "cfr")
+        except Exception:
+            chosen = ("-fps_mode", "cfr")
+        _FPS_MODE_MEMO[key] = chosen
+        return list(chosen)
+
+
+def detect_hw_encoder(executable: str | Path | None = None) -> dict[str, Any]:
+    """Cached real-encode probe across NVIDIA `h264_nvenc`, Intel `h264_qsv`, and AMD `h264_amf` (keyed per FFmpeg binary)."""
     global _HW_ENC_CACHE, _NVENC_CACHE
-    exe = find_ffmpeg()
+    exe = str(executable) if executable else find_ffmpeg()
+    key = os.path.normcase(str(Path(exe).resolve())) if Path(exe).exists() else os.path.normcase(exe)
     with _NVENC_LOCK:
-        if _HW_ENC_CACHE is not None:
+        if executable is None and _HW_ENC_CACHE is None:
+            _HW_ENC_MEMO.clear()
+        if executable is None and _HW_ENC_CACHE is not None and key in _HW_ENC_MEMO:
             return dict(_HW_ENC_CACHE)
+        if key in _HW_ENC_MEMO:
+            return dict(_HW_ENC_MEMO[key])
 
         candidates = (
             ("h264_nvenc", "NVIDIA NVENC 硬件加速", ["-c:v", "h264_nvenc", "-pix_fmt", "yuv420p"]),
@@ -465,15 +524,19 @@ def detect_hw_encoder() -> dict[str, Any]:
             except Exception:
                 continue
 
-        if _NVENC_CACHE is None:
-            _NVENC_CACHE = bool(chosen["nvenc"])
-        _HW_ENC_CACHE = dict(chosen)
+        _HW_ENC_MEMO[key] = dict(chosen)
+        if executable is None:
+            if _NVENC_CACHE is None:
+                _NVENC_CACHE = bool(chosen["nvenc"])
+            _HW_ENC_CACHE = dict(chosen)
         return dict(chosen)
 
 
-def detect_nvenc() -> bool:
-    """Cached probe checking whether `h264_nvenc` is operational on this machine's GPU & driver."""
+def detect_nvenc(executable: str | Path | None = None) -> bool:
+    """Cached probe checking whether `h264_nvenc` is operational on this machine's GPU, driver, and FFmpeg binary."""
     global _NVENC_CACHE
+    if executable is not None:
+        return bool(detect_hw_encoder(executable=executable).get("nvenc"))
     exe = find_ffmpeg()
     with _NVENC_LOCK:
         if _NVENC_CACHE is not None:
@@ -501,10 +564,11 @@ def video_encode_args(
     prefer_gpu: bool = True,
     quality_enhance: bool = True,
     fast_slice: bool = False,
+    executable: str | Path | None = None,
 ) -> list[str]:
     """Return H.264 encoder flags (`h264_nvenc` / `h264_qsv` / `h264_amf` when available, else `libx264`)."""
     if prefer_gpu:
-        hw = detect_hw_encoder()
+        hw = detect_hw_encoder(executable=executable)
         enc = str(hw.get("encoder") or "libx264")
         if enc == "h264_nvenc":
             preset = "p3" if fast_slice else ("p5" if quality_enhance else "p4")
@@ -761,11 +825,7 @@ def split_video_into_clean_shots(
     has_audio = bool(info.get("has_audio", False))
     vf_parts = ["scale='trunc(iw/2)*2':'trunc(ih/2)*2'"]
     if info.get("is_hdr"):
-        vf_parts.insert(
-            0,
-            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
-            "zscale=t=bt709:m=bt709:r=limited,format=yuv420p",
-        )
+        vf_parts.insert(0, f"{SAFE_HDR_TONEMAP_PREFIX}format=yuv420p")
     vf_str = ",".join(vf_parts)
 
     for idx, (s_raw, e_raw) in enumerate(raw_shots):
@@ -863,10 +923,7 @@ def extract_thumbnail(video_path: str | Path, out_jpg: str | Path, at_sec: float
 
     vf = "scale='max(2,trunc(iw/2)*2)':'max(2,trunc(ih/2)*2)'"
     if info.get("is_hdr"):
-        vf = (
-            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
-            "zscale=t=bt709:m=bt709:r=limited,format=yuv420p," + vf
-        )
+        vf = f"{SAFE_HDR_TONEMAP_PREFIX}format=yuv420p,{vf}"
     run_ffmpeg(
         [
             "-y",

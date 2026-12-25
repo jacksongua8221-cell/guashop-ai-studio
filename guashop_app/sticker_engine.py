@@ -1583,6 +1583,7 @@ def render_video_with_stickers_and_face_shield(
     progress_cb: Callable[[int, str], None] | None = None,
     cancel_event: threading.Event | None = None,
     is_cancelled: Callable[[], bool] | None = None,
+    _allow_gpu: bool = True,
 ) -> dict[str, Any]:
     """Apply smart-corner ambient stickers and/or local face-tracking occlusion onto `input_video` -> `output_video`."""
     if (cancel_event is not None and cancel_event.is_set()) or (is_cancelled is not None and is_cancelled()):
@@ -1641,7 +1642,8 @@ def render_video_with_stickers_and_face_shield(
         while t_kf < lim_kf and len(st_kfs) < 160:
             st_kfs.append(f"{t_kf:.3f}")
             t_kf += st_rng.uniform(0.62 * step_scale, 1.32 * step_scale)
-    st_enc_base = list(video_encode_args(prefer_gpu=True))
+    st_enc_base = list(video_encode_args(prefer_gpu=bool(_allow_gpu), executable=ffmpeg_bin))
+    using_hw_enc = any(hw in st_enc_base for hw in ("h264_nvenc", "h264_qsv", "h264_amf"))
     if "h264_nvenc" in st_enc_base:
         # Use p2 on NVENC for >350fps streaming encode with identical VBR CQ quality
         st_enc_base = ["p2" if x in ("p4", "p5") else x for x in st_enc_base]
@@ -1651,9 +1653,11 @@ def render_video_with_stickers_and_face_shield(
         st_enc_base.extend(["-forced_idr", "1"])
     elif "libx264" in st_enc_base:
         st_enc_base = ["superfast" if x == "veryfast" else x for x in st_enc_base]
+    cpu_fallback_base: list[str] = ["-c:v", "libx264", "-preset", "superfast", "-crf", "18", "-pix_fmt", "yuv420p"]
     if int(maxrate_kbps or 0) >= 600:
         mk = int(maxrate_kbps)
         st_enc_base.extend(["-maxrate", f"{mk}k", "-bufsize", f"{mk * 2}k"])
+        cpu_fallback_base.extend(["-maxrate", f"{mk}k", "-bufsize", f"{mk * 2}k"])
     st_kf_flags: list[str] = ["-g", str(st_gop)]
     if st_kfs:
         st_kf_flags.extend(["-force_key_frames", ",".join(st_kfs)])
@@ -1675,17 +1679,26 @@ def render_video_with_stickers_and_face_shield(
             last_v = out_lbl
 
         filter_parts.append(f"[{last_v}]format=yuv420p[vout]")
-        cmd: list[str | Path] = [
+        base_cmd: list[str | Path] = [
             *inputs,
             "-filter_complex", ";".join(filter_parts),
             "-map", "[vout]",
         ]
         if has_audio:
-            cmd.extend(["-map", "0:a:0", *safe_audio_codec_flags])
+            base_cmd.extend(["-map", "0:a:0", *safe_audio_codec_flags])
         else:
-            cmd.append("-an")
-        cmd.extend([*st_enc_base, *st_kf_flags, *SDR_COLOR_TAGS, "-movflags", "+faststart", str(dst)])
-        run_ffmpeg(cmd, timeout=600.0)
+            base_cmd.append("-an")
+        enc_choices = [st_enc_base, cpu_fallback_base] if using_hw_enc else [st_enc_base]
+        last_amb_exc: Exception | None = None
+        for cur_enc in enc_choices:
+            try:
+                run_ffmpeg([*base_cmd, *cur_enc, *st_kf_flags, *SDR_COLOR_TAGS, "-movflags", "+faststart", str(dst)], timeout=600.0, executable=ffmpeg_bin)
+                last_amb_exc = None
+                break
+            except Exception as amb_exc:
+                last_amb_exc = amb_exc
+        if last_amb_exc is not None:
+            raise last_amb_exc
         return {
             "ok": True,
             "stickers_applied": len(planned_stickers),
@@ -2021,6 +2034,31 @@ def render_video_with_stickers_and_face_shield(
                     except (BrokenPipeError, OSError) as pipe_exc:
                         stderr_thread.join(timeout=2.0)
                         err_msg = b"".join(stderr_tail).decode("utf-8", errors="replace")[-320:]
+                        if _allow_gpu and using_hw_enc:
+                            cap.release()
+                            return render_video_with_stickers_and_face_shield(
+                                input_video,
+                                output_video,
+                                ambient_enabled=ambient_enabled,
+                                ambient_frequency=ambient_frequency,
+                                ambient_count=ambient_count,
+                                ambient_pick_mode=ambient_pick_mode,
+                                ambient_place_mode=ambient_place_mode,
+                                ambient_selected_ids=ambient_selected_ids,
+                                ambient_scale_ratio=ambient_scale_ratio,
+                                face_shield_enabled=face_shield_enabled,
+                                face_shield_style=face_shield_style,
+                                face_avatar_id=face_avatar_id,
+                                face_scale=face_scale,
+                                face_shield_coverage=face_shield_coverage,
+                                preserve_first_frame=preserve_first_frame,
+                                seed=seed,
+                                maxrate_kbps=maxrate_kbps,
+                                progress_cb=progress_cb,
+                                cancel_event=cancel_event,
+                                is_cancelled=is_cancelled,
+                                _allow_gpu=False,
+                            )
                         raise RuntimeError(f"人脸遮挡视频编码流提前中断: {err_msg or pipe_exc}") from pipe_exc
                 frame_idx += 1
                 if progress_cb and (frame_idx % 24 == 0 or frame_idx == est_total):
@@ -2058,6 +2096,31 @@ def render_video_with_stickers_and_face_shield(
             if (cancel_event is not None and cancel_event.is_set()) or (is_cancelled is not None and is_cancelled()):
                 raise RuntimeError("任务已由用户手动取消")
             if rc != 0 or not mux_out.is_file():
+                if _allow_gpu and using_hw_enc:
+                    cap.release()
+                    return render_video_with_stickers_and_face_shield(
+                        input_video,
+                        output_video,
+                        ambient_enabled=ambient_enabled,
+                        ambient_frequency=ambient_frequency,
+                        ambient_count=ambient_count,
+                        ambient_pick_mode=ambient_pick_mode,
+                        ambient_place_mode=ambient_place_mode,
+                        ambient_selected_ids=ambient_selected_ids,
+                        ambient_scale_ratio=ambient_scale_ratio,
+                        face_shield_enabled=face_shield_enabled,
+                        face_shield_style=face_shield_style,
+                        face_avatar_id=face_avatar_id,
+                        face_scale=face_scale,
+                        face_shield_coverage=face_shield_coverage,
+                        preserve_first_frame=preserve_first_frame,
+                        seed=seed,
+                        maxrate_kbps=maxrate_kbps,
+                        progress_cb=progress_cb,
+                        cancel_event=cancel_event,
+                        is_cancelled=is_cancelled,
+                        _allow_gpu=False,
+                    )
                 raise RuntimeError(f"人脸遮挡视频编码失败 (rc={rc}): {stderr_txt[-300:]}")
         finally:
             cap.release()
